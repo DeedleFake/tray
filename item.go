@@ -22,6 +22,7 @@ const (
 const (
 	itemInter  = "org.freedesktop.StatusNotifierItem"
 	itemInter2 = "org.kde.StatusNotifierItem"
+	propsInter = "org.freedesktop.DBus.Properties"
 )
 
 var (
@@ -50,7 +51,7 @@ type Item struct {
 // them set will likely not be useful, however, if it isn't completely
 // broken depending on the desktop environment.
 func New(props ...ItemProp) (*Item, error) {
-	conn, err := dbus.ConnectSessionBus(dbus.WithIncomingInterceptor(claimMenuReplies))
+	conn, err := dbus.ConnectSessionBus(dbus.WithIncomingInterceptor(claimReplies))
 	if err != nil {
 		return nil, fmt.Errorf("connect to session bus: %w", err)
 	}
@@ -222,7 +223,7 @@ func (item *Item) onWatcherNameOwnerChanged(sig *dbus.Signal) {
 
 func (item *Item) exportProps() error {
 	p := newItemPropsStore(item.conn)
-	if err := item.conn.Export(p, itemPath, "org.freedesktop.DBus.Properties"); err != nil {
+	if err := item.conn.Export(p, itemPath, propsInter); err != nil {
 		return err
 	}
 	item.props = p

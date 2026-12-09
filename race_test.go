@@ -58,7 +58,7 @@ func testSetConcurrentWithGet(t *testing.T, name string, set func(image.Image) I
 	})
 	wg.Go(func() {
 		for range n {
-			v, err := item.props.Get(itemInter, name)
+			v, err := item.props.Get(dbus.Message{}, itemInter, name)
 			if err != nil {
 				t.Error(err)
 				return
@@ -120,7 +120,7 @@ func TestMenuIconThemePathConcurrentWithGet(t *testing.T) {
 	})
 	wg.Go(func() {
 		for range n {
-			v, err := menu.props.Get(menuInter, "IconThemePath")
+			v, err := menu.props.Get(dbus.Message{}, menuInter, "IconThemePath")
 			if err != nil {
 				t.Error(err)
 				return

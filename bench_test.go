@@ -246,13 +246,13 @@ func BenchmarkItemGetters(b *testing.B) {
 	b.Run("PropsGet", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			_, _ = item.props.Get(itemInter, "Title")
+			_, _ = item.props.Get(dbus.Message{}, itemInter, "Title")
 		}
 	})
 	b.Run("PropsGetAll", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			_, _ = item.props.GetAll(itemInter)
+			_, _ = item.props.GetAll(dbus.Message{}, itemInter)
 		}
 	})
 }
@@ -517,7 +517,7 @@ func BenchmarkDBusMenu(b *testing.B) {
 			_, _, _ = dm.AboutToShowGroup(ids)
 		}
 	})
-	b.Run("ClaimMenuReplies_Match", func(b *testing.B) {
+	b.Run("ClaimReplies_Match", func(b *testing.B) {
 		msg := &dbus.Message{
 			Type: dbus.TypeMethodCall,
 			Headers: map[dbus.HeaderField]dbus.Variant{
@@ -530,10 +530,10 @@ func BenchmarkDBusMenu(b *testing.B) {
 		b.ResetTimer()
 		for b.Loop() {
 			msg.Flags = 0
-			claimMenuReplies(msg)
+			claimReplies(msg)
 		}
 	})
-	b.Run("ClaimMenuReplies_Miss", func(b *testing.B) {
+	b.Run("ClaimReplies_Miss", func(b *testing.B) {
 		msg := &dbus.Message{
 			Type: dbus.TypeMethodCall,
 			Headers: map[dbus.HeaderField]dbus.Variant{
@@ -546,7 +546,7 @@ func BenchmarkDBusMenu(b *testing.B) {
 		b.ResetTimer()
 		for b.Loop() {
 			msg.Flags = 0
-			claimMenuReplies(msg)
+			claimReplies(msg)
 		}
 	})
 }

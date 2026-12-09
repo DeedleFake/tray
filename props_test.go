@@ -41,13 +41,13 @@ func TestPrecomputedSignaturesMatchGodbus(t *testing.T) {
 func TestItemPropsStoreErrorsAndRoundTrip(t *testing.T) {
 	item := newTestItem(t)
 
-	if _, err := item.props.Get("org.example.Wrong", "Title"); err != prop.ErrIfaceNotFound {
+	if _, err := item.props.Get(dbus.Message{}, "org.example.Wrong", "Title"); err != prop.ErrIfaceNotFound {
 		t.Fatalf("Get bad iface err = %v, want %v", err, prop.ErrIfaceNotFound)
 	}
-	if _, err := item.props.Get(itemInter, "NoSuchProp"); err != prop.ErrPropNotFound {
+	if _, err := item.props.Get(dbus.Message{}, itemInter, "NoSuchProp"); err != prop.ErrPropNotFound {
 		t.Fatalf("Get bad prop err = %v, want %v", err, prop.ErrPropNotFound)
 	}
-	if _, err := item.props.GetAll("org.example.Wrong"); err != prop.ErrIfaceNotFound {
+	if _, err := item.props.GetAll(dbus.Message{}, "org.example.Wrong"); err != prop.ErrIfaceNotFound {
 		t.Fatalf("GetAll bad iface err = %v, want %v", err, prop.ErrIfaceNotFound)
 	}
 	if err := item.props.Set("org.example.Wrong", "Title", dbus.MakeVariant("x")); err != prop.ErrIfaceNotFound {
@@ -128,21 +128,21 @@ func TestItemPropsStoreErrorsAndRoundTrip(t *testing.T) {
 		t.Fatal("IsMenu = false")
 	}
 
-	all1, derr := item.props.GetAll(itemInter)
+	all1, derr := item.props.GetAll(dbus.Message{}, itemInter)
 	if derr != nil {
 		t.Fatal(derr)
 	}
-	all2, derr := item.props.GetAll(itemInter2)
+	all2, derr := item.props.GetAll(dbus.Message{}, itemInter2)
 	if derr != nil {
 		t.Fatal(derr)
 	}
 	if len(all1) != 16 || len(all2) != 16 {
 		t.Fatalf("GetAll len = %d, %d; want 16", len(all1), len(all2))
 	}
-	if got, derr := item.props.Get(itemInter2, "Title"); derr != nil || got.Value() != "My Title" {
+	if got, derr := item.props.Get(dbus.Message{}, itemInter2, "Title"); derr != nil || got.Value() != "My Title" {
 		t.Fatalf("Get Title = (%v, %v)", got, derr)
 	}
-	if got, derr := item.props.Get(itemInter, "Menu"); derr != nil || got.Value() != menuPath {
+	if got, derr := item.props.Get(dbus.Message{}, itemInter, "Menu"); derr != nil || got.Value() != menuPath {
 		t.Fatalf("Get Menu = (%v, %v)", got, derr)
 	}
 }

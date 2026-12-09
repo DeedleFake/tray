@@ -5,7 +5,6 @@ import (
 	"reflect"
 	"strings"
 
-	"deedles.dev/tray/internal/set"
 	"github.com/godbus/dbus/v5"
 )
 
@@ -40,21 +39,37 @@ func ClickedHandler(handler func(data any, timestamp uint32) error) MenuEventHan
 type dbusmenu Menu
 
 // godbus writes a method's reply only after the method returns, which is
-// after it has released menu.m. A SetProps in that gap emits a newer
-// ItemsPropertiesUpdated that reaches the host first, and the host then
-// applies the stale reply over it. So the methods whose replies carry item
-// properties write the reply themselves while they still hold menu.m, and
-// claimMenuReplies stops godbus from sending a second one.
+// after it has released its lock. A SetProps in that gap emits a newer
+// ItemsPropertiesUpdated or PropertiesChanged that reaches the host
+// first, and the host then applies the stale reply over it. So the
+// methods whose replies carry properties write the reply themselves while
+// they still hold the lock, and claimReplies stops godbus from sending a
+// second one.
 
 // flagReplyOwed is a flag bit the D-Bus spec leaves unused. It is only
-// ever set in memory, on a call that claimMenuReplies also marked
+// ever set in memory, on a call that claimReplies also marked
 // FlagNoReplyExpected, so godbus never answers it on success.
 const flagReplyOwed dbus.Flags = 0x80
 
-// replyingMethods is every method that takes a dbus.Message. A method
-// needs that parameter to address its reply, so the parameter is the
-// opt-in, and there is no second list to keep in sync.
-var replyingMethods = methodsTaking(reflect.TypeFor[*dbusmenu](), reflect.TypeFor[dbus.Message]())
+// replyingMethod is a method as a call addresses it.
+type replyingMethod struct {
+	path   dbus.ObjectPath
+	member string
+}
+
+// replyingMethods maps every exported method that takes a dbus.Message to
+// the interface it is exported on. A method needs that parameter to
+// address its reply, so the parameter is the opt-in, and there is no
+// second list of methods to keep in sync. No two interfaces on one path
+// share a member name, so a call without an interface still finds its
+// method.
+var replyingMethods = func() map[replyingMethod]string {
+	m := make(map[replyingMethod]string)
+	addMethodsTakingMessage(m, menuPath, menuInter, reflect.TypeFor[*dbusmenu]())
+	addMethodsTakingMessage(m, menuPath, propsInter, reflect.TypeFor[*menuPropsStore]())
+	addMethodsTakingMessage(m, itemPath, propsInter, reflect.TypeFor[*itemPropsStore]())
+	return m
+}()
 
 var (
 	rootLayoutProps = map[string]dbus.Variant{
@@ -67,37 +82,36 @@ var (
 	hdrSigInt32      = dbus.MakeVariantWithSignature(sigInt32, sigSignature)
 	hdrSigBytes      = dbus.MakeVariantWithSignature(sigBytes, sigSignature)
 	hdrSigShortcut   = dbus.MakeVariantWithSignature(sigShortcut, sigSignature)
+	hdrSigVariant    = dbus.MakeVariantWithSignature(sigVariant, sigSignature)
+	hdrSigVariantMap = dbus.MakeVariantWithSignature(sigVariantMap, sigSignature)
 )
 
-func methodsTaking(t, param reflect.Type) set.Set[string] {
-	s := make(set.Set[string])
-	for m := range t.Methods() {
-		for in := range m.Type.Ins() {
-			if in == param {
-				s.Add(m.Name)
+func addMethodsTakingMessage(m map[replyingMethod]string, path dbus.ObjectPath, iface string, t reflect.Type) {
+	msg := reflect.TypeFor[dbus.Message]()
+	for method := range t.Methods() {
+		for in := range method.Type.Ins() {
+			if in == msg {
+				m[replyingMethod{path: path, member: method.Name}] = iface
 				break
 			}
 		}
 	}
-	return s
 }
 
-// claimMenuReplies is the connection's incoming interceptor. godbus runs
-// it on the reader goroutine before dispatching the call, so it must not
-// take any menu lock.
-func claimMenuReplies(msg *dbus.Message) {
+// claimReplies is the connection's incoming interceptor. godbus runs it
+// on the reader goroutine before dispatching the call, so it must not
+// take any lock.
+func claimReplies(msg *dbus.Message) {
 	if msg.Type != dbus.TypeMethodCall || msg.Flags&dbus.FlagNoReplyExpected != 0 {
 		return
 	}
 	path, _ := msg.Headers[dbus.FieldPath].Value().(dbus.ObjectPath)
-	if path != menuPath {
-		return
-	}
-	if iface, ok := msg.Headers[dbus.FieldInterface].Value().(string); ok && iface != menuInter {
-		return
-	}
 	member, _ := msg.Headers[dbus.FieldMember].Value().(string)
-	if !replyingMethods.Contains(member) {
+	want, ok := replyingMethods[replyingMethod{path: path, member: member}]
+	if !ok {
+		return
+	}
+	if iface, ok := msg.Headers[dbus.FieldInterface].Value().(string); ok && iface != want {
 		return
 	}
 	msg.Flags |= dbus.FlagNoReplyExpected | flagReplyOwed
@@ -105,24 +119,24 @@ func claimMenuReplies(msg *dbus.Message) {
 
 // reply sends v as the reply to call and returns it, so that the reply
 // body is always exactly what the method returns. The caller must hold
-// menu.m.
-func reply[T any](menu *dbusmenu, call dbus.Message, sig dbus.Variant, v T) (T, *dbus.Error) {
+// the lock that orders the reply against the signals it races with.
+func reply[T any](conn *dbus.Conn, call dbus.Message, sig dbus.Variant, v T) (T, *dbus.Error) {
 	if call.Flags&flagReplyOwed != 0 {
-		menu.send(call, sig, v)
+		sendReply(conn, call, sig, v)
 	}
 	return v, nil
 }
 
-func reply2[T, U any](menu *dbusmenu, call dbus.Message, sig dbus.Variant, v T, u U) (T, U, *dbus.Error) {
+func reply2[T, U any](conn *dbus.Conn, call dbus.Message, sig dbus.Variant, v T, u U) (T, U, *dbus.Error) {
 	if call.Flags&flagReplyOwed != 0 {
-		menu.send(call, sig, v, u)
+		sendReply(conn, call, sig, v, u)
 	}
 	return v, u, nil
 }
 
-// send builds the reply the same way godbus's handleCall does. Errors
-// stay with godbus, which sends them regardless of the flags.
-func (menu *dbusmenu) send(call dbus.Message, sig dbus.Variant, body ...any) {
+// sendReply builds the reply the same way godbus's handleCall does.
+// Errors stay with godbus, which sends them regardless of the flags.
+func sendReply(conn *dbus.Conn, call dbus.Message, sig dbus.Variant, body ...any) {
 	if call.Flags&flagReplyOwed == 0 {
 		return
 	}
@@ -132,9 +146,9 @@ func (menu *dbusmenu) send(call dbus.Message, sig dbus.Variant, body ...any) {
 	if s, ok := call.Headers[dbus.FieldSender]; ok {
 		h[dbus.FieldDestination] = s
 	}
-	c := menu.item.conn.Send(&dbus.Message{Type: dbus.TypeMethodReply, Headers: h, Body: body}, nil)
+	c := conn.Send(&dbus.Message{Type: dbus.TypeMethodReply, Headers: h, Body: body}, nil)
 	if c.Err != nil && debugEnabled {
-		logger.Error("write menu reply", "err", c.Err)
+		logger.Error("write reply", "err", c.Err)
 	}
 }
 
@@ -202,7 +216,7 @@ func (menu *dbusmenu) GetLayout(call dbus.Message, parentID int, recursionDepth 
 			return menu.revision, menuLayout{}, dbus.MakeFailedError(fmt.Errorf("unknown node with ID %v", parentID))
 		}
 	} else if recursionDepth < 0 && menu.layoutCacheValid && len(menu.dirty) == 0 {
-		return reply2(menu, call, hdrSigLayout, menu.revision, menu.layoutCache)
+		return reply2(menu.item.conn, call, hdrSigLayout, menu.revision, menu.layoutCache)
 	}
 
 	layout := menu.buildLayout(parent, recursionDepth, propertyNames)
@@ -211,7 +225,7 @@ func (menu *dbusmenu) GetLayout(call dbus.Message, parentID int, recursionDepth 
 		menu.layoutCacheValid = true
 	}
 
-	return reply2(menu, call, hdrSigLayout, menu.revision, layout)
+	return reply2(menu.item.conn, call, hdrSigLayout, menu.revision, layout)
 }
 
 func (menu *dbusmenu) GetGroupProperties(call dbus.Message, ids []int, propertyNames []string) ([]menuProps, *dbus.Error) {
@@ -248,7 +262,7 @@ func (menu *dbusmenu) GetGroupProperties(call dbus.Message, ids []int, propertyN
 			item.m.RUnlock()
 		}
 	}
-	return reply(menu, call, hdrSigGroupProps, r)
+	return reply(menu.item.conn, call, hdrSigGroupProps, r)
 }
 
 func menuPropHeaderSig(name string, val any) dbus.Variant {
@@ -293,7 +307,7 @@ func (menu *dbusmenu) GetProperty(call dbus.Message, id int, name string) (any, 
 	if call.Flags&flagReplyOwed != 0 {
 		sig = menuPropHeaderSig(name, v)
 	}
-	return reply(menu, call, sig, v)
+	return reply(menu.item.conn, call, sig, v)
 }
 
 func (menu *dbusmenu) getHandler(id int) MenuEventHandler {

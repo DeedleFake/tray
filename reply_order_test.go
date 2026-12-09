@@ -197,7 +197,7 @@ func newHostedMenu(t *testing.T, stall *sendStall) (menu *Menu, menuObj, itemObj
 	addr := startBus(t)
 	item := &Item{}
 	conn, err := dbus.Connect(addr,
-		dbus.WithIncomingInterceptor(claimMenuReplies),
+		dbus.WithIncomingInterceptor(claimReplies),
 		dbus.WithOutgoingInterceptor(stall.intercept),
 	)
 	if err != nil {
@@ -214,7 +214,7 @@ func newHostedMenu(t *testing.T, stall *sendStall) (menu *Menu, menuObj, itemObj
 		host.Close()
 		conn.Close()
 	})
-	for _, iface := range []string{menuInter, "org.freedesktop.DBus.Properties"} {
+	for _, iface := range []string{menuInter, propsInter} {
 		err = host.AddMatchSignal(dbus.WithMatchSender(conn.Names()[0]), dbus.WithMatchInterface(iface))
 		if err != nil {
 			t.Fatal(err)
@@ -230,13 +230,17 @@ func newHostedMenu(t *testing.T, stall *sendStall) (menu *Menu, menuObj, itemObj
 	return item.menu, host.Object(conn.Names()[0], menuPath), host.Object(conn.Names()[0], itemPath), view
 }
 
-// replyingArgs has valid arguments for every member of replyingMethods,
-// for a menu whose only item has ID 1. TestMenuRepliesOnce fails when a
-// member is missing, so opting a method in forces a test for it.
-var replyingArgs = map[string][]any{
-	"GetLayout":          {int32(0), int32(-1), []string{}},
-	"GetGroupProperties": {[]int32{1}, []string{}},
-	"GetProperty":        {int32(1), "label"},
+// replyingArgs has valid arguments for every method in replyingMethods,
+// for a menu whose only item has ID 1. TestRepliesOnce fails when a
+// method is missing, so opting a method in forces a test for it.
+var replyingArgs = map[replyingMethod][]any{
+	{menuPath, "GetLayout"}:          {int32(0), int32(-1), []string{}},
+	{menuPath, "GetGroupProperties"}: {[]int32{1}, []string{}},
+	{menuPath, "GetProperty"}:        {int32(1), "label"},
+	{menuPath, "Get"}:                {menuInter, "Status"},
+	{menuPath, "GetAll"}:             {menuInter},
+	{itemPath, "Get"}:                {itemInter, "Title"},
+	{itemPath, "GetAll"}:             {itemInter},
 }
 
 // TestSetPropsBeforeUnwrittenReply holds a props reply in godbus's write
@@ -244,7 +248,8 @@ var replyingArgs = map[string][]any{
 // the host must get the reply before the newer signal and end up showing
 // the new label.
 func TestSetPropsBeforeUnwrittenReply(t *testing.T) {
-	for method, args := range replyingArgs {
+	for _, method := range []string{"GetLayout", "GetGroupProperties", "GetProperty"} {
+		args := replyingArgs[replyingMethod{menuPath, method}]
 		t.Run(method, func(t *testing.T) {
 			stall := &sendStall{}
 			menu, obj, _, view := newHostedMenu(t, stall)
@@ -326,39 +331,53 @@ func callTimeout(obj dbus.BusObject, method string, args ...any) *dbus.Call {
 	return obj.CallWithContext(ctx, method, 0, args...)
 }
 
-// TestMenuRepliesOnce checks every method in replyingMethods: one reply
+// TestRepliesOnce checks every method in replyingMethods: one reply
 // when a reply is expected, whose signature matches introspection, and
 // none when the caller set NoReplyExpected.
-func TestMenuRepliesOnce(t *testing.T) {
-	outs := make(map[string]string)
-	for _, m := range introspect.Methods((*dbusmenu)(nil)) {
-		var sig strings.Builder
-		for _, a := range m.Args {
-			if a.Direction == "out" {
-				sig.WriteString(a.Type)
+func TestRepliesOnce(t *testing.T) {
+	outs := make(map[replyingMethod]string)
+	for _, exported := range []struct {
+		path dbus.ObjectPath
+		v    any
+	}{
+		{menuPath, (*dbusmenu)(nil)},
+		{menuPath, (*menuPropsStore)(nil)},
+		{itemPath, (*itemPropsStore)(nil)},
+	} {
+		for _, m := range introspect.Methods(exported.v) {
+			var sig strings.Builder
+			for _, a := range m.Args {
+				if a.Direction == "out" {
+					sig.WriteString(a.Type)
+				}
 			}
+			outs[replyingMethod{exported.path, m.Name}] = sig.String()
 		}
-		outs[m.Name] = sig.String()
 	}
 
-	for name := range replyingMethods {
-		args, ok := replyingArgs[name]
+	for method, iface := range replyingMethods {
+		args, ok := replyingArgs[method]
 		if !ok {
-			t.Fatalf("%v writes its own reply but has no entry in replyingArgs", name)
+			t.Fatalf("%v writes its own reply but has no entry in replyingArgs", method)
 		}
-		t.Run(name, func(t *testing.T) {
-			menu, obj, _, view := newHostedMenu(t, &sendStall{})
+		t.Run(string(method.path)+"/"+method.member, func(t *testing.T) {
+			menu, menuObj, itemObj, view := newHostedMenu(t, &sendStall{})
 			if _, err := menu.AddChild(MenuItemLabel("x")); err != nil {
 				t.Fatal(err)
 			}
+			obj := menuObj
+			if method.path == itemPath {
+				obj = itemObj
+			}
+			name := iface + "." + method.member
 
-			call := callTimeout(obj, menuInter+"."+name, args...)
+			call := callTimeout(obj, name, args...)
 			if call.Err != nil {
 				t.Fatal(call.Err)
 			}
 			serial := view.lastCall()
 			// A second call as a barrier for duplicate replies.
-			if err := callTimeout(obj, menuInter+"."+name, args...).Err; err != nil {
+			if err := callTimeout(obj, name, args...).Err; err != nil {
 				t.Fatal(err)
 			}
 			time.Sleep(50 * time.Millisecond)
@@ -367,13 +386,13 @@ func TestMenuRepliesOnce(t *testing.T) {
 				t.Fatalf("got %d replies, want 1", len(r))
 			}
 			sig, _ := r[0].Headers[dbus.FieldSignature].Value().(dbus.Signature)
-			if name != "GetProperty" && sig.String() != outs[name] { // GetProperty's `any` is sent as its dynamic type, as before
-				t.Fatalf("reply signature %q, introspection says %q", sig, outs[name])
+			if method.member != "GetProperty" && sig.String() != outs[method] { // GetProperty's `any` is sent as its dynamic type, as before
+				t.Fatalf("reply signature %q, introspection says %q", sig, outs[method])
 			}
 
 			before := len(view.snapshot())
-			obj.Go(menuInter+"."+name, dbus.FlagNoReplyExpected, nil, args...)
-			if err := callTimeout(obj, menuInter+"."+name, args...).Err; err != nil {
+			obj.Go(name, dbus.FlagNoReplyExpected, nil, args...)
+			if err := callTimeout(obj, name, args...).Err; err != nil {
 				t.Fatal(err)
 			}
 			time.Sleep(50 * time.Millisecond)
@@ -398,6 +417,82 @@ func propChange(msg *dbus.Message, name string) (any, bool) {
 	}
 	v, ok := msg.Body[1].(map[string]dbus.Variant)[name]
 	return v.Value(), ok
+}
+
+// TestPropsSetPropsBeforeUnwrittenReply holds a Properties.Get or GetAll
+// reply in godbus's write path and runs Item.SetProps meanwhile. SetProps
+// must wait for the reply, so the host gets the old value before the
+// PropertiesChanged that replaces it.
+func TestPropsSetPropsBeforeUnwrittenReply(t *testing.T) {
+	tests := []struct {
+		method replyingMethod
+		prop   string
+		set    func(string) ItemProp
+	}{
+		{replyingMethod{itemPath, "Get"}, "Title", ItemTitle},
+		{replyingMethod{itemPath, "GetAll"}, "Title", ItemTitle},
+		{replyingMethod{menuPath, "Get"}, "Status", func(v string) ItemProp { return ItemMenuStatus(MenuStatus(v)) }},
+		{replyingMethod{menuPath, "GetAll"}, "Status", func(v string) ItemProp { return ItemMenuStatus(MenuStatus(v)) }},
+	}
+	for _, test := range tests {
+		t.Run(string(test.method.path)+"/"+test.method.member, func(t *testing.T) {
+			stall := &sendStall{}
+			menu, menuObj, itemObj, view := newHostedMenu(t, stall)
+			item := menu.item
+			if err := item.SetProps(test.set("old")); err != nil {
+				t.Fatal(err)
+			}
+			obj := menuObj
+			if test.method.path == itemPath {
+				obj = itemObj
+			}
+
+			stall.arm(isReply)
+			call := obj.Go(propsInter+"."+test.method.member, 0, nil, replyingArgs[test.method]...)
+			serial := view.lastCall()
+			stall.waitHeld(t)
+
+			done := make(chan error, 1)
+			go func() { done <- item.SetProps(test.set("new")) }()
+			select {
+			case err := <-done:
+				t.Fatalf("SetProps returned (%v) while the reply was unwritten", err)
+			case <-time.After(50 * time.Millisecond):
+			}
+			close(stall.release)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			<-call.Done
+			if call.Err != nil {
+				t.Fatal(call.Err)
+			}
+
+			var last any
+			deadline := time.Now().Add(5 * time.Second)
+			for last != "new" && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+				for _, msg := range view.snapshot() {
+					switch {
+					case msg.Type == dbus.TypeMethodReply && replySerial(msg) == serial:
+						switch body := msg.Body[0].(type) {
+						case dbus.Variant:
+							last = body.Value()
+						case map[string]dbus.Variant:
+							last = body[test.prop].Value()
+						}
+					default:
+						if v, ok := propChange(msg, test.prop); ok {
+							last = v
+						}
+					}
+				}
+			}
+			if last != "new" {
+				t.Fatalf("host ends up with %v, want %q", last, "new")
+			}
+		})
+	}
 }
 
 // TestConcurrentSetPropsSignalInCommitOrder holds the first SetProps's
