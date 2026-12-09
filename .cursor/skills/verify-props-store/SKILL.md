@@ -5,7 +5,7 @@ description: Model-check deedles.dev/tray's item and menu property stores (itemP
 
 # Verify props store
 
-`Item.SetProps` writes through two stores, one for the StatusNotifierItem properties and one for the dbusmenu properties. Each keeps an immutable snapshot in an `atomic.Pointer`. `commit` takes the store's `mu`, loads the snapshot, merges the masked fields into a new one, stores it, releases `mu`, and then emits `PropertiesChanged`. `SetProps` then emits its `New*` signals. `Get` and `GetAll` load the snapshot with no lock, and `GetAll` fills the snapshot's `allCache`, which `Get` also reads. godbus writes the `Get` reply after `Get` returns.
+`Item.SetProps` writes through two stores, one for the StatusNotifierItem properties and one for the dbusmenu properties. Each keeps an immutable snapshot in an `atomic.Pointer`. `commit` takes the store's `mu`, loads the snapshot, merges the masked fields into a new one, stores it, emits `PropertiesChanged`, and then releases `mu`. `SetProps` then emits its `New*` signals. `Get` and `GetAll` take `mu` for reading, load the snapshot, and write their own reply before releasing it. `claimReplies` marks those calls so godbus does not reply a second time. `GetAll` fills the snapshot's `allCache`, which `Get` also reads.
 
 The model in `model/PropsStore.tla` runs two `SetProps` calls and a host's `Get` calls in every order. Both stores have the same shape, so one model covers both, and each code fact must hold for both.
 
@@ -33,8 +33,8 @@ Output and counterexamples go to `.cursor/skills/verify-props-store/out/`, which
 |---|---|---|
 | `NoLostUpdate` | Once no commit is between load and store, every field holds the value of the last commit that set it. | Two `SetProps` calls on different properties race, and one change is silently undone. |
 | `GetSeesCurrentSnapshot` | A `Get` returns the stored snapshot's value, never an older snapshot's `allCache`. | The host reads an old title or icon after a change. |
-| `ChangedSignalsConverge` | A host that follows `PropertiesChanged` alone ends with the stored values once every `SetProps` has finished. | Known finding, see below. |
-| `GetReplyNotStale` | The host never applies a `Get` reply older than a `PropertiesChanged` it already read. | Known finding, see below. |
+| `ChangedSignalsConverge` | A host that follows `PropertiesChanged` alone ends with the stored values once every `SetProps` has finished. | Two `SetProps` calls on the same property emit their signals in the opposite order from their commits, and the host shows the older value. |
+| `GetReplyNotStale` | The host never applies a `Get` reply older than a `PropertiesChanged` it already read. | A `Get` reply with the old value overtakes the newer `PropertiesChanged`, and the host shows the old value. |
 | `SignalGetSeesCommit` | A `Get` the host sends on a `New*` signal sees the commit that signal announced. | The host refetches on `NewIcon` and gets the old icon. |
 
 ## Bounds and assumptions
@@ -45,6 +45,7 @@ Output and counterexamples go to `.cursor/skills/verify-props-store/out/`, which
 The script stops with `MODEL STALE` when one of these no longer matches the code:
 
 - `Get` and `GetAll` load the snapshot and read `allCache` from it.
+- `claimReplies` covers both stores' methods, so a reply `Get` or `GetAll` writes is the only one. `verify-menu-replies` checks the claim and the reply paths.
 - `all()` fills `allCache` from its own snapshot.
 - `commit` and the getters are the only writers and readers of `state`.
 - `Item.SetProps` is the only caller of `commit`.
@@ -66,11 +67,11 @@ Not modeled: `ItemHandler` and `ItemMenuHandler` do not stage into `itemProps`. 
 
 | Constant | TRUE when | Property it guards |
 |---|---|---|
-| `MergeUnderLock` | both `commit` bodies lock `mu`, load, merge, store, and unlock in that order | `NoLostUpdate` |
+| `MergeUnderLock` | both `commit` bodies lock `mu`, load, merge, and store before `mu` is released, either by a deferred `Unlock` or an `Unlock` right after the store | `NoLostUpdate` |
 | `StoresMerged` | both `commit` bodies store the merged snapshot | `NoLostUpdate` |
 | `FreshCachePerCommit` | both `commit` bodies build a new snapshot and neither copies `allCache` into it | `GetSeesCurrentSnapshot` |
-| `EmitUnderMu` | both `commit` bodies emit `PropertiesChanged` before `mu.Unlock()`. FALSE on the current code. | `ChangedSignalsConverge` |
-| `RepliesOrdered` | both stores' `Get` take a `dbus.Message`, so they could write their own reply. FALSE on the current code. | `GetReplyNotStale` |
+| `EmitUnderMu` | both `commit` bodies emit `PropertiesChanged` while holding `mu`: they defer the `Unlock`, or emit before it | `ChangedSignalsConverge` |
+| `RepliesOrdered` | both stores' `Get` and `GetAll` take `call dbus.Message`, hold `mu.RLock` with a deferred `RUnlock` from before the load, and return every success through `reply(p.conn, call, ...)` | `GetReplyNotStale` |
 | `SignalAfterCommit` | `Item.SetProps` commits both stores before its `emitSignal` loop | `SignalGetSeesCommit` |
 
 When a check fails, follow the same four cases as `verify-menu-replies`: an intended fact change, an accidental regex miss, an assumption that broke on purpose, or a step that changed with no fact. Never loosen a property to make it pass.
@@ -81,44 +82,31 @@ When a check fails, follow the same four cases as `verify-menu-replies`: an inte
 |---|---|
 | `Lock`, `Merge`, `Store`, `Unlock`, `Emit` | `itemPropsStore.commit` and `menuPropsStore.commit` |
 | `Signal`, `EarlySignal` | the `emitSignal` loop in `Item.SetProps`, after or (without `SignalAfterCommit`) before the commits |
-| `HostGet`, `Load` | a host's `Get`, and `Get` loading the snapshot and its `allCache` |
-| `Reply` | godbus `handleCall` writing the `Get` reply after `Get` returns |
+| `HostGet`, `Load` | a host's `Get`, and `Get` loading the snapshot and its `allCache`. With `RepliesOrdered`, `Load` also writes the reply, under the read lock |
+| `Reply` | without `RepliesOrdered`: godbus `handleCall` writing the `Get` reply after `Get` returns |
 | `HostRead` | the host applying `PropertiesChanged`, a `Get` reply, or a `New*` signal, which makes it send a `Get` |
 
 ## Break tests
 
 | Mutation | Fails |
 |---|---|
-| `commit` drops `p.mu.Lock()` and `Unlock()` | `NoLostUpdate` |
+| `commit` drops `p.mu.Lock()` and its deferred `Unlock()` | `NoLostUpdate` |
+| `commit` unlocks `mu` right after the store, before the emit | `ChangedSignalsConverge` |
+| `Get` returns its value for godbus to reply instead of calling `reply` | `GetReplyNotStale` |
 | `commit` drops `p.state.Store(merged)` | `NoLostUpdate` |
 | `itemPropsStore.commit` copies the old `allCache` into the merged snapshot | `GetSeesCurrentSnapshot` |
 | `Item.SetProps` runs its `emitSignal` loop before the commits | `SignalGetSeesCommit` |
 
 ## Findings
 
-Both findings are interop issues with low harm. A host shows a stale value until the next change to the same property. The code is not changed here.
+The main run holds every property. Two findings from earlier runs are fixed, and their control runs keep them visible:
 
-**`ChangedSignalsConverge`: concurrent `SetProps` can emit `PropertiesChanged` out of commit order.** `commit` emits after it releases `mu`, so two goroutines setting the same property can send their signals in the opposite order from their commits. TLC's shortest path, in the code's words:
-
-1. Goroutine 1 calls `SetProps(ItemTitle("1"))`. `commit` locks `mu`, merges, stores title 1, and unlocks.
-2. Goroutine 2 calls `SetProps(ItemTitle("2"), ...)`. `commit` locks, merges, stores title 2, unlocks, and emits `PropertiesChanged` with title 2.
-3. Goroutine 1 now emits its `PropertiesChanged` with title 1.
-4. A host that follows `PropertiesChanged` shows title 1. The store holds title 2.
-
-The fix the model checks, `EmitUnderMu`, emits before `mu.Unlock()`.
-
-**`GetReplyNotStale`: a `Get` reply can overtake a newer `PropertiesChanged`.** godbus writes the `Get` reply after `Get` returns, with no lock. TLC's shortest path:
-
-1. Goroutine 1 calls `SetProps` and `commit` locks `mu`.
-2. The host calls `Get` for the same property. `Get` loads the old snapshot and returns, but godbus has not written the reply yet.
-3. `commit` stores the new value, unlocks, and emits `PropertiesChanged` with it.
-4. godbus writes the `Get` reply with the old value. The host applies the new value, then the old one.
-
-The fix the model checks, `RepliesOrdered`, has `Get` write its own reply under `mu`, the way `verify-menu-replies` checks for the dbusmenu methods.
+- `ChangedSignalsConverge` failed because `commit` emitted after releasing `mu`, so two goroutines setting the same property could send their signals in the opposite order from their stores. `commit` now holds `mu` through the emit. `TestConcurrentSetPropsSignalInCommitOrder` holds one emit on a real bus and checks the order.
+- `GetReplyNotStale` failed because godbus wrote the `Get` reply after `Get` returned, with no lock, so it could follow a newer `PropertiesChanged`. `Get` and `GetAll` now write their reply under the read lock. `TestPropsSetPropsBeforeUnwrittenReply` checks the order on a real bus.
 
 ## Keep it in step with the code
 
-Sync commit: `22acd23` (the model was last confirmed to describe the covered code at this commit)
+Sync commit: `6b63b4d` (the model was last confirmed to describe the covered code at this commit)
 
 Covered code:
 
