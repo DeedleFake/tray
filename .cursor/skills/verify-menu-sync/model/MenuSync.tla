@@ -48,8 +48,8 @@ CONSTANTS
   MaxOpens,  \* times the host opens its menu (gnome-closed and qt)
   HostKinds, \* the hosts to check, a subset of {"gnome-open", "gnome-closed", "qt"}
   \* Code facts. scripts/check-menu-sync reads each one from the code.
-  LateReply,               \* GetLayout and GetGroupProperties leave their reply to godbus,
-                           \* which writes it after the deferred Menu.m unlock
+  LateReply,               \* GetLayout, GetGroupProperties, and AboutToShow leave their
+                           \* reply to godbus, which writes it after the deferred Menu.m unlock
   RevisionBumps,           \* updateLayout: menu.revision++ before its Emit loop
   AddChildSignalsLayout,   \* Menu.AddChild and MenuItem.AddChild call updateLayout
   RemoveSignalsLayout,     \* MenuItem.Remove calls updateLayout
@@ -62,7 +62,9 @@ CONSTANTS
   ParentMustBeLive,        \* AddChild/AppendChild refuse a receiver not in Menu.nodes
   RestoreRemovedToNodes,   \* AppendChild/MoveBefore put a removed child back in Menu.nodes
   RejectCycleMoves,        \* AppendChild/MoveBefore refuse a move under the item or a descendant
-  ShowFollowsWithLayout    \* AboutToShow emits LayoutUpdated(id) after its reply
+  ShowFollowsWithLayout,   \* AboutToShow emits LayoutUpdated(id) after its reply when
+                           \* it replies true or the node has no children
+  ShowAlwaysFollows        \* with ShowFollowsWithLayout, it emits after every reply
 
 Root == 0
 Ids == 1..MaxItems
@@ -300,14 +302,15 @@ AppAppendsChild == (\E c \in Created, d \in {Root} \cup Created : AppendChild(c,
 AppMovesBefore == (\E c, s \in Created : MoveBefore(c, s)) /\ AppCall
 
 -----------------------------------------------------------------------------
-(* The item's side of GetLayout and GetGroupProperties, dbusmenu.go and    *)
-(* godbus.                                                                  *)
+(* The item's side of GetLayout, GetGroupProperties, and AboutToShow, in   *)
+(* dbusmenu.go and godbus.                                                 *)
 
 \* godbus runs each call on its own goroutine. GetLayout builds its reply
 \* under Menu.m. GetGroupProperties reads every id in the call that is in
-\* Menu.nodes under Menu.m. Without LateReply, the method writes its reply
-\* with conn.Send before it unlocks, so building and writing are one step.
-\* With LateReply, godbus writes the reply as a later step.
+\* Menu.nodes under Menu.m. AboutToShow reads Menu.dirty under Menu.m.
+\* Without LateReply, the method writes its reply with conn.Send before it
+\* unlocks, so building and writing are one step. With LateReply, godbus
+\* writes the reply as a later step.
 ReplyTo(c) ==
   CASE c.kind = "layout" ->
          [t |-> "layout-reply", gen |-> c.gen, view |-> View(kids, label)]
@@ -317,28 +320,34 @@ ReplyTo(c) ==
     [] c.kind = "show" ->
          [t |-> "show-reply", val |-> Root \in dirty]
 
-\* AboutToShow is not a replying method, so godbus always writes its
-\* reply after the method returns.
+(* With ShowFollowsWithLayout, AboutToShow emits LayoutUpdated(rev, id)    *)
+(* after its reply, still under Menu.m, when it replies true or the node   *)
+(* has no children: the cases where Plasma swallows the next LayoutUpdated *)
+(* for that id. With LateReply the signal goes out first and godbus writes *)
+(* the reply later.                                                        *)
+ShowFollow(c) ==
+  IF /\ c.kind = "show"
+     /\ ShowFollowsWithLayout
+     /\ (ShowAlwaysFollows \/ Root \in dirty \/ Len(kids[Root]) = 0)
+  THEN <<LayoutMsg(rev, Root)>>
+  ELSE <<>>
+
 Serve(c) ==
   /\ calls' = calls \ {c}
-  /\ IF LateReply \/ c.kind = "show"
+  /\ IF LateReply
      THEN /\ served' = served \cup {ReplyTo(c)}
-          /\ UNCHANGED out
-     ELSE /\ out' = Append(out, ReplyTo(c))
+          /\ out' = out \o ShowFollow(c)
+     ELSE /\ out' = out \o <<ReplyTo(c)>> \o ShowFollow(c)
           /\ UNCHANGED served
   \* buildChildren removes each node GetLayout(0, -1) walks from Menu.dirty.
   /\ dirty' = IF c.kind = "layout" THEN dirty \ Below(kids, Root) ELSE dirty
   /\ UNCHANGED <<nodes, kids, par, label, rev, lastId, ops, hv, want,
                  revLog, menuShut, hostVars>>
 
-\* With ShowFollowsWithLayout, every AboutToShow reply is followed by
-\* LayoutUpdated for the root. Plasma swallows the first LayoutUpdated after
-\* a true reply or an empty menu, so that one is the one it drops.
+\* godbus writes a reply after the method returns, with LateReply.
 Reply(r) ==
   /\ served' = served \ {r}
-  /\ out' = IF r.t = "show-reply" /\ ShowFollowsWithLayout
-            THEN out \o <<r, LayoutMsg(rev, Root)>>
-            ELSE Append(out, r)
+  /\ out' = Append(out, r)
   /\ UNCHANGED <<nodes, kids, par, label, rev, lastId, ops, calls, hv, want,
                  revLog, menuShut, dirty, hostVars>>
 
