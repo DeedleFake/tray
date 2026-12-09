@@ -48,9 +48,6 @@ KNOWN_FINDINGS=()
 if [[ $HOST == qt ]]; then
   PROPERTIES=(QtLayoutConverges PropsConverge RevisionsIncrease LabelChangeKeepsMenuOpen)
   CONTROLS+=(QtLayoutConverges:ShowFollowsWithLayout=FALSE)
-  # Properties the current code is known to break, as
-  # PROPERTY:FIX_CONSTANT. See Findings in SKILL.md.
-  KNOWN_FINDINGS=(QtLayoutConverges:ShowAlwaysFollows)
 else
   PROPERTIES=(LayoutConverges PropsConverge RevisionsIncrease LabelChangeKeepsMenuOpen)
   CONTROLS+=(
@@ -148,9 +145,5 @@ assume "AboutToShow sends its reply before LayoutUpdated" "$(not "$(anchor dbusm
 # revision when it replies true or the node has no children. Plasma's
 # importer drops the first LayoutUpdated after either, so it needs one.
 flag ShowFollowsWithLayout "$(anchor dbusmenu.go "$show"'if id == 0 \{\s*node = \(\*Menu\)\(menu\)\s*\} else if item := menu\.nodes\[id\]; item != nil \{\s*node = item\s*\}\s*if node != nil && \(needUpdate \|\| len\(node\.getChildren\(\)\) == 0\) \{\s*err := menu\.item\.conn\.Emit\(menuPath, "com\.canonical\.dbusmenu\.LayoutUpdated", menu\.revision, id\)')"
-
-# TRUE when AboutToShow emits that LayoutUpdated for every known node,
-# whatever it replies.
-flag ShowAlwaysFollows "$(anchor dbusmenu.go "$show"'\n\tif node != nil \{\s*err := menu\.item\.conn\.Emit\(menuPath, "com\.canonical\.dbusmenu\.LayoutUpdated", menu\.revision, id\)')"
 
 tlc_main

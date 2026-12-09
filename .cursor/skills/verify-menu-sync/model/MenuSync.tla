@@ -21,8 +21,10 @@
 (*    Opening sends AboutToShow(0). A true reply, or an empty menu, marks  *)
 (*    the root as refreshed by AboutToShow and refreshes it; the next      *)
 (*    LayoutUpdated for the root only clears that mark. Other              *)
-(*    LayoutUpdated signals refresh. A refresh is modeled as               *)
-(*    GetLayout(0, -1), which can only help the host converge.             *)
+(*    LayoutUpdated signals refresh. It applies every GetLayout reply,     *)
+(*    while GNOME drops one from a layout update it cancelled. A refresh   *)
+(*    is modeled as GetLayout(0, -1), which can only help the host         *)
+(*    converge; Plasma asks for GetLayout(id, 1).                          *)
 (*                                                                         *)
 (* Menu.dirty is modeled because AboutToShow returns whether it holds the  *)
 (* id: updateLayout and emitPropertiesUpdated add the parent they name,    *)
@@ -62,9 +64,8 @@ CONSTANTS
   ParentMustBeLive,        \* AddChild/AppendChild refuse a receiver not in Menu.nodes
   RestoreRemovedToNodes,   \* AppendChild/MoveBefore put a removed child back in Menu.nodes
   RejectCycleMoves,        \* AppendChild/MoveBefore refuse a move under the item or a descendant
-  ShowFollowsWithLayout,   \* AboutToShow emits LayoutUpdated(id) after its reply when
+  ShowFollowsWithLayout    \* AboutToShow emits LayoutUpdated(id) after its reply when
                            \* it replies true or the node has no children
-  ShowAlwaysFollows        \* with ShowFollowsWithLayout, it emits after every reply
 
 Root == 0
 Ids == 1..MaxItems
@@ -328,7 +329,7 @@ ReplyTo(c) ==
 ShowFollow(c) ==
   IF /\ c.kind = "show"
      /\ ShowFollowsWithLayout
-     /\ (ShowAlwaysFollows \/ Root \in dirty \/ Len(kids[Root]) = 0)
+     /\ (Root \in dirty \/ Len(kids[Root]) = 0)
   THEN <<LayoutMsg(rev, Root)>>
   ELSE <<>>
 
@@ -387,7 +388,10 @@ Host ==
             /\ UNCHANGED <<want, calls, layoutFlag, propsFlag, rootShown>>
        [] m.t = "layout-reply" ->
             LET new == DOMAIN m.view \ DOMAIN hv IN
-            /\ hv' = IF m.gen = want THEN m.view ELSE hv
+            \* GNOME cancels a GetLayout in flight when a newer one starts,
+            \* so a reply from an older one is dropped. Plasma applies every
+            \* reply it gets.
+            /\ hv' = IF m.gen = want \/ host = "qt" THEN m.view ELSE hv
             /\ calls' = IF m.gen = want /\ new # {} /\ host # "qt"
                         THEN calls \cup {[kind |-> "props", gen |-> want, ids |-> new]}
                         ELSE calls

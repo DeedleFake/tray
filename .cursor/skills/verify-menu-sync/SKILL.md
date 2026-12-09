@@ -13,7 +13,7 @@ The model has three hosts, each checked in its own TLC run:
 
 - `gnome-open`: the GNOME AppIndicator extension's `DBusClient` (`dbusMenu.js` in ubuntu/gnome-shell-extension-appindicator) with its menu open. `LayoutUpdated` cancels any layout update in flight and calls `GetLayout(0, -1)`. `ItemsPropertiesUpdated` patches items it already has. A `GetLayout` reply replaces its copy, properties included, and it calls `GetGroupProperties` for the items new to it.
 - `gnome-closed`: the same client, starting with its menu closed. While closed with a non-empty root, it only flags `LayoutUpdated` and `ItemsPropertiesUpdated`. Opening refetches the layout if flagged, else every known item's properties, and calls `AboutToShow(0)`, which requests a layout when it returns true.
-- `qt`: Plasma's libdbusmenuqt `DBusMenuImporter` for the root menu. Opening calls `AboutToShow(0)`. A true reply, or an empty menu, puts the root in `m_idsRefreshedByAboutToShow` and refreshes it. The next `LayoutUpdated` for the root only takes it out of that set. Other `LayoutUpdated` signals refresh. A refresh is modeled as `GetLayout(0, -1)`, which can only help the host converge.
+- `qt`: Plasma's libdbusmenuqt `DBusMenuImporter` for the root menu. Opening calls `AboutToShow(0)`. A true reply, or an empty menu, puts the root in `m_idsRefreshedByAboutToShow` and refreshes it. The next `LayoutUpdated` for the root only takes it out of that set. Other `LayoutUpdated` signals refresh. It applies every `GetLayout` reply it gets. A refresh is modeled as `GetLayout(0, -1)`, which can only help the host converge. Plasma asks for `GetLayout(id, 1)`.
 
 ## Run it
 
@@ -69,9 +69,18 @@ These are assumptions the script cannot read from the code:
 
 - godbus serves each call on its own goroutine. `claimReplies` makes `GetLayout`, `GetGroupProperties`, and `AboutToShow` write their reply before they unlock `Menu.m`. `verify-menu-replies` checks the handoff itself.
 - All messages from the item reach the host in the order the item sent them, as D-Bus guarantees for one connection.
-- The hosts behave as described above. The GNOME code is `_onSignal`, `_onPropertiesUpdated`, `_layoutUpdateUpdateAsync`, `_doLayoutUpdate`, `_requestProperties`, and the menu open handler in `dbusMenu.js`. The Plasma code is `slotLayoutUpdated`, `slotAboutToShowDBusCallFinished`, and `refresh` in libdbusmenuqt's `dbusmenuimporter.cpp`.
+- The hosts behave as described above. Host behavior read from source:
+  - GNOME, ubuntu/gnome-shell-extension-appindicator `fbc758a`, `dbusMenu.js`:
+    - A new layout update cancels the `GetLayout` in flight (`_layoutUpdateUpdateAsync`, lines 349-350), so a reply from a cancelled one never arrives. The model does this with the `m.gen = want` check on layout replies.
+    - Every `LayoutUpdated` and a true `AboutToShow` reply start a full `GetLayout(0, -1)` (lines 355, 484-490, 520-523).
+    - That layout reply writes `type` and `children-display` through `propertySet` (lines 392-395), which emits `property-changed` every time (lines 128-131). `_onPropertyChanged` then calls `_replaceSelf` (lines 704-705), which destroys the item and builds a new one. So an extra `LayoutUpdated`, or `needUpdate=true`, rebuilds submenu items, and an open submenu goes with its item.
+  - Plasma, plasma-workspace v6.8.4 `11d97cc` (same as master `f92595a`), `libdbusmenuqt/dbusmenuimporter.cpp`:
+    - `slotGetLayoutFinished` (line 368) applies every `GetLayout` reply. It has no generation check and never cancels a call, so the model lets the qt host apply every layout reply.
+    - Swallow mark: when `AboutToShow` returns true, or the Qt menu is empty, `slotAboutToShowDBusCallFinished` (lines 503-508) puts the id in `m_idsRefreshedByAboutToShow` and refreshes. The next `LayoutUpdated` for that id removes it from the set and does nothing else (`slotLayoutUpdated`, lines 298-303).
+    - It drops nothing that arrives before that reply. The id enters the set only when the reply is handled, so an earlier `LayoutUpdated` refreshes.
+    - `refresh` calls `GetLayout(id, 1)` (lines 81-83).
 - Every item gets a label when it is created. Other properties change the same way a label does.
-- Only the root menu is modeled for Plasma. Submenus go through the same importer code with their own id.
+- Only the root menu is modeled for Plasma. Submenus go through the same importer code with their own id, but the model does not cover them. See the limit under Findings.
 
 ## Read the result
 
@@ -100,7 +109,6 @@ The script prints `code facts` first. Each is a model constant read from the cod
 | `SetPropsSignalsProps` | an unconditional call to `emitPropertiesUpdated` in `MenuItem.SetProps` | `PropsConverge` |
 | `SetPropsSignalsLayout` | any call to `updateLayout` in `MenuItem.SetProps`. FALSE is correct. | `LabelChangeKeepsMenuOpen` when TRUE |
 | `ShowFollowsWithLayout` | `AboutToShow` emits `LayoutUpdated(menu.revision, id)` for a known node when it replies true or the node has no children. TRUE is the current code. | `QtLayoutConverges` when FALSE |
-| `ShowAlwaysFollows` | that emit is under `if node != nil` alone, so it follows every reply. FALSE on the current code. | `QtLayoutConverges` stays broken while FALSE, see Findings |
 | `RemoveLeavesOrphans`, `RemovedKeepsParent`, `ParentMustBeLive`, `RestoreRemovedToNodes`, `RejectCycleMoves` | the tree rules `verify-menu-tree` checks on the real code. They only shape which trees this model reaches. | none here |
 
 An unconditional call is a statement at the top level of the method body, one tab deep. A call moved under an `if` turns the fact FALSE, and the model then treats the method as never sending the signal. When a condition is intended, model it as its own action instead of trusting the FALSE.
@@ -135,24 +143,17 @@ A new method that changes the menu has no fact and no action. Model it before tr
 | Mutation | Fails |
 |---|---|
 | `updateLayout` drops `menu.revision++` | `RevisionsIncrease` on every host |
-| `Menu.AddChild` drops its `updateLayout(menu)` call | `LayoutConverges` on both GNOME hosts, and `QtLayoutConverges` even with its fix on |
+| `Menu.AddChild` drops its `updateLayout(menu)` call | `LayoutConverges` on both GNOME hosts, and `QtLayoutConverges` |
 | `MenuItem.SetProps` drops its `emitPropertiesUpdated` call | `PropsConverge` on every host |
-| `AboutToShow` drops its `LayoutUpdated` emit | `QtLayoutConverges` even with `ShowAlwaysFollows` TRUE |
+| `AboutToShow` drops its `LayoutUpdated` emit | `QtLayoutConverges` |
 
 ## Findings
 
-GNOME, open and closed, passes every property. Plasma has one known finding, narrower than the one an earlier run found.
+None. GNOME, open and closed, and Plasma all pass every property.
 
-The earlier finding: libdbusmenuqt drops the first `LayoutUpdated` for a menu after `AboutToShow` returns true or the menu was empty, because it expects that signal to answer its own refresh. The tray sent none, so a real change could be the one it dropped. `AboutToShow` now emits `LayoutUpdated(id)` after its reply when it replies true or the node has no children. The control with `ShowFollowsWithLayout` FALSE shows the old path, and `TestAboutToShowFollowsWithLayout` checks the signal on a real bus. The emit is conditional because GNOME refetches the whole layout on every `LayoutUpdated` and rebuilds each submenu item from its `children-display`, so an emit after every `AboutToShow` would close a GNOME submenu as it opens.
+The earlier Plasma finding came from the model, not the code. It dropped a layout reply whose generation was older than the host's latest request, which is GNOME's cancel. Plasma applies every reply, so the dropped reply was the one that would have brought its copy up to date. The qt host now applies every layout reply, and the current code passes. The earlier emit from `AboutToShow` stays as it is. `AboutToShow` emits `LayoutUpdated(id)` after its reply when it replies true or the node has no children, because Plasma drops the next `LayoutUpdated` for an id it marked. The control with `ShowFollowsWithLayout` FALSE shows that path, and `TestAboutToShowFollowsWithLayout` checks the signal on a real bus. The emit stays conditional because GNOME rebuilds submenu items on every `LayoutUpdated` (see the host assumptions above).
 
-**`QtLayoutConverges`: Plasma can still miss a change when its menu is empty but the tray's is not.** libdbusmenuqt checks its own copy for emptiness. `Menu.dirty` is shared by every caller, so an earlier `GetLayout` can clear it before Plasma has a layout. TLC's shortest path, in the code's words:
-
-1. Plasma opens the menu and calls `AboutToShow(0)`. Before the tray serves it, the app adds an item, and Plasma's `GetLayout(0, -1)` for that change is served first, which takes the root out of `Menu.dirty`.
-2. `AboutToShow(0)` returns false, and the root has a child, so the tray sends no `LayoutUpdated`.
-3. Plasma has not applied the `GetLayout` reply yet, so its menu is empty. It marks the root in `m_idsRefreshedByAboutToShow` and refreshes.
-4. The app removes the item. Plasma applies the refresh, then takes 0 out of `m_idsRefreshedByAboutToShow` on the remove's `LayoutUpdated` and does nothing else. It shows the removed item until the layout changes again.
-
-The same can happen when a new importer opens a menu whose `Menu.dirty` another caller already cleared, for example after plasmashell restarts. The fix the model checks, `ShowAlwaysFollows`, emits after every `AboutToShow`, which costs GNOME the submenu rebuild described above. The code is not changed for it here.
+**Unmodeled limit: Plasma submenus.** Plasma refreshes with `GetLayout(id, 1)`, which returns one level of children. Tray's `buildChildren` returns before it removes the parent from `Menu.dirty` when the depth is 0, so a root refresh at depth 1 does not clear a submenu's id, but a full `GetLayout` from another caller does. `Menu.dirty` is shared by every caller. So a new Plasma importer, for example after plasmashell restarts, can open a submenu whose Qt menu is empty while the tray's submenu is not, and get `AboutToShow` false with no `LayoutUpdated` after it. Plasma then marks the submenu and drops the next real `LayoutUpdated` for it, and shows the old submenu until the layout changes again. The model covers only the root and gives Plasma a full layout, so it does not see this. Per-sender dirty tracking would fix it. It is not done.
 
 The control run with `LateReply` TRUE shows what `GetLayout` and `GetGroupProperties` writing their own reply prevents: a `GetGroupProperties` reply read before a `SetProps` but written after its `ItemsPropertiesUpdated`, so the host applies the newer label and then the older one. `TestSetPropsBeforeUnwrittenReply` checks the real order on a bus.
 
