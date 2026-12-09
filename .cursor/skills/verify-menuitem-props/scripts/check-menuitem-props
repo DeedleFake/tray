@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Explores every sequence of MenuItem property calls up to the bound
+# against the real code and checks the properties in SKILL.md.
+# usage: check-menuitem-props [--only PROPERTY]
+set -euo pipefail
+export FV_MAX_DEPTH=${MAX_DEPTH:-5}
+ROOT=$(git rev-parse --show-toplevel)
+exec "$ROOT/.cursor/fv/fv-harness" verify-menuitem-props TestFVMenuItemProps "$@"
