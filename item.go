@@ -74,11 +74,6 @@ func New(props ...ItemProp) (*Item, error) {
 		return nil, fmt.Errorf("export StatusNotifierItem: %w", err)
 	}
 
-	err = item.watchWatcher()
-	if err != nil {
-		return nil, fmt.Errorf("watch StatusNotifierWatcher: %w", err)
-	}
-
 	return &item, nil
 }
 
@@ -132,6 +127,13 @@ func (item *Item) export(props []ItemProp) error {
 	err = item.SetProps(props...)
 	if err != nil {
 		return fmt.Errorf("set properties: %w", err)
+	}
+
+	// Watch before registering, or a watcher that restarts in between
+	// drops the item without the NameOwnerChanged ever arriving.
+	err = item.watchWatcher()
+	if err != nil {
+		return fmt.Errorf("watch StatusNotifierWatcher: %w", err)
 	}
 
 	return item.registerWithWatchers()

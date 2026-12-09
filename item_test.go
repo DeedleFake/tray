@@ -2,6 +2,7 @@ package tray
 
 import (
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -58,18 +59,28 @@ func TestFailedNewClosesConn(t *testing.T) {
 	}
 }
 
-const kdeWatcherName = "org.kde.StatusNotifierWatcher"
+const (
+	fdWatcherName  = "org.freedesktop.StatusNotifierWatcher"
+	kdeWatcherName = "org.kde.StatusNotifierWatcher"
+)
 
 type fakeWatcher struct {
 	registered chan string
+	// beforeReply, if set, runs inside RegisterStatusNotifierItem
+	// before the reply is sent.
+	beforeReply func()
 }
 
 func (w *fakeWatcher) RegisterStatusNotifierItem(service string) *dbus.Error {
+	if w.beforeReply != nil {
+		w.beforeReply()
+	}
 	w.registered <- service
 	return nil
 }
 
-func startKDEWatcher(t *testing.T, addr string) (*fakeWatcher, *dbus.Conn) {
+// startWatcher claims name with a fake watcher. beforeReply may be nil.
+func startWatcher(t *testing.T, addr, name string, beforeReply func(*dbus.Conn)) (*fakeWatcher, *dbus.Conn) {
 	t.Helper()
 	conn, err := dbus.Connect(addr)
 	if err != nil {
@@ -77,12 +88,15 @@ func startKDEWatcher(t *testing.T, addr string) (*fakeWatcher, *dbus.Conn) {
 	}
 	t.Cleanup(func() { conn.Close() })
 	w := &fakeWatcher{registered: make(chan string, 8)}
-	if err := conn.Export(w, "/StatusNotifierWatcher", kdeWatcherName); err != nil {
+	if beforeReply != nil {
+		w.beforeReply = func() { beforeReply(conn) }
+	}
+	if err := conn.Export(w, "/StatusNotifierWatcher", name); err != nil {
 		t.Fatal(err)
 	}
-	reply, err := conn.RequestName(kdeWatcherName, dbus.NameFlagDoNotQueue)
+	reply, err := conn.RequestName(name, dbus.NameFlagDoNotQueue)
 	if err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
-		t.Fatalf("request %s: reply=%v err=%v", kdeWatcherName, reply, err)
+		t.Fatalf("request %s: reply=%v err=%v", name, reply, err)
 	}
 	return w, conn
 }
@@ -124,7 +138,7 @@ func TestItemReregistersWhenWatcherRestarts(t *testing.T) {
 	}
 	t.Cleanup(func() { probe.Close() })
 
-	first, firstConn := startKDEWatcher(t, addr)
+	first, firstConn := startWatcher(t, addr, kdeWatcherName, nil)
 	item, err := New()
 	if err != nil {
 		t.Fatal(err)
@@ -137,7 +151,7 @@ func TestItemReregistersWhenWatcherRestarts(t *testing.T) {
 	}
 	waitNameOwner(t, probe, kdeWatcherName, false)
 
-	second, _ := startKDEWatcher(t, addr)
+	second, _ := startWatcher(t, addr, kdeWatcherName, nil)
 	waitNameOwner(t, probe, kdeWatcherName, true)
 	waitRegistered(t, second.registered)
 }
@@ -152,7 +166,7 @@ func TestCloseStopsWatcherWatch(t *testing.T) {
 	}
 	t.Cleanup(func() { probe.Close() })
 
-	first, firstConn := startKDEWatcher(t, addr)
+	first, firstConn := startWatcher(t, addr, kdeWatcherName, nil)
 	item, err := New()
 	if err != nil {
 		t.Fatal(err)
@@ -171,7 +185,7 @@ func TestCloseStopsWatcherWatch(t *testing.T) {
 	}
 	waitNameOwner(t, probe, kdeWatcherName, false)
 
-	second, _ := startKDEWatcher(t, addr)
+	second, _ := startWatcher(t, addr, kdeWatcherName, nil)
 	waitNameOwner(t, probe, kdeWatcherName, true)
 	select {
 	case name := <-second.registered:
@@ -179,3 +193,33 @@ func TestCloseStopsWatcherWatch(t *testing.T) {
 	case <-time.After(500 * time.Millisecond):
 	}
 }
+
+// TestItemReregistersWhenWatcherRestartsDuringRegister restarts the
+// watcher while it handles the item's first RegisterStatusNotifierItem,
+// before it replies. New must already be watching, so the item registers
+// with the new watcher.
+func TestItemReregistersWhenWatcherRestartsDuringRegister(t *testing.T) {
+	addr := startBus(t)
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", addr)
+
+	var restart sync.Once
+	restarted := make(chan *fakeWatcher, 1)
+	first, _ := startWatcher(t, addr, kdeWatcherName, func(conn *dbus.Conn) {
+		restart.Do(func() {
+			if _, err := conn.ReleaseName(kdeWatcherName); err != nil {
+				t.Error(err)
+			}
+			// RequestName returns after the bus has sent NameOwnerChanged.
+			second, _ := startWatcher(t, addr, kdeWatcherName, nil)
+			restarted <- second
+		})
+	})
+	item, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = item.Close() })
+	waitRegistered(t, first.registered)
+	waitRegistered(t, (<-restarted).registered)
+}
+
