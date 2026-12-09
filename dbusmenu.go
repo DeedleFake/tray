@@ -372,7 +372,7 @@ func (menu *dbusmenu) EventGroup(events []menuEvent) ([]int, *dbus.Error) {
 	return ids, nil
 }
 
-func (menu *dbusmenu) AboutToShow(id int) (bool, *dbus.Error) {
+func (menu *dbusmenu) AboutToShow(call dbus.Message, id int) (bool, *dbus.Error) {
 	if debugEnabled {
 		logger.Info("menu method", "name", "AboutToShow", "id", id)
 	}
@@ -380,7 +380,27 @@ func (menu *dbusmenu) AboutToShow(id int) (bool, *dbus.Error) {
 	menu.m.RLock()
 	defer menu.m.RUnlock()
 
-	return menu.dirty.Contains(id), nil
+	needUpdate := menu.dirty.Contains(id)
+	sendReply(menu.item.conn, call, hdrSigBool, needUpdate)
+
+	// libdbusmenuqt refreshes a menu after a true reply or when the menu
+	// is empty, and then ignores the next LayoutUpdated for it, expecting
+	// that signal to answer AboutToShow. Send it here, after the reply, so
+	// that it doesn't swallow the signal of a real change instead.
+	var node menuNode
+	if id == 0 {
+		node = (*Menu)(menu)
+	} else if item := menu.nodes[id]; item != nil {
+		node = item
+	}
+	if node != nil && (needUpdate || len(node.getChildren()) == 0) {
+		err := menu.item.conn.Emit(menuPath, "com.canonical.dbusmenu.LayoutUpdated", menu.revision, id)
+		if err != nil && debugEnabled {
+			logger.Error("emit LayoutUpdated after AboutToShow", "id", id, "err", err)
+		}
+	}
+
+	return needUpdate, nil
 }
 
 func (menu *dbusmenu) AboutToShowGroup(ids []int) (updates []menuUpdate, invalid []int, derr *dbus.Error) {

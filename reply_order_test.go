@@ -237,6 +237,7 @@ var replyingArgs = map[replyingMethod][]any{
 	{menuPath, "GetLayout"}:          {int32(0), int32(-1), []string{}},
 	{menuPath, "GetGroupProperties"}: {[]int32{1}, []string{}},
 	{menuPath, "GetProperty"}:        {int32(1), "label"},
+	{menuPath, "AboutToShow"}:        {int32(0)},
 	{menuPath, "Get"}:                {menuInter, "Status"},
 	{menuPath, "GetAll"}:             {menuInter},
 	{itemPath, "Get"}:                {itemInter, "Title"},
@@ -577,5 +578,73 @@ func TestRequestActivationAfterRemove(t *testing.T) {
 	}
 	if !slices.Equal(got, []int32{int32(live.id)}) {
 		t.Fatalf("ItemActivationRequested for %v, want only the live item %d", got, live.id)
+	}
+}
+
+// TestAboutToShowFollowsWithLayout checks that AboutToShow sends
+// LayoutUpdated for the id after its reply exactly when libdbusmenuqt
+// ignores the next LayoutUpdated: on a true reply or an empty menu.
+func TestAboutToShowFollowsWithLayout(t *testing.T) {
+	menu, menuObj, _, view := newHostedMenu(t, &sendStall{})
+
+	barrier := func() {
+		t.Helper()
+		if err := callTimeout(menuObj, menuInter+".GetGroupProperties", []int32{}, []string{}).Err; err != nil {
+			t.Fatal(err)
+		}
+	}
+	aboutToShow := func(id int) (needUpdate, followed bool) {
+		t.Helper()
+		// Earlier signals arrive before the barrier's reply.
+		barrier()
+		before := len(view.snapshot())
+		call := callTimeout(menuObj, menuInter+".AboutToShow", int32(id))
+		if call.Err != nil {
+			t.Fatal(call.Err)
+		}
+		if err := call.Store(&needUpdate); err != nil {
+			t.Fatal(err)
+		}
+		serial := view.lastCall()
+		// The barrier's reply comes after a LayoutUpdated sent after this one.
+		barrier()
+		replyAt := -1
+		for i, msg := range view.snapshot()[before:] {
+			switch {
+			case msg.Type == dbus.TypeMethodReply && replySerial(msg) == serial:
+				replyAt = i
+			case msg.Type == dbus.TypeSignal && member(msg) == "LayoutUpdated":
+				if replyAt < 0 {
+					t.Fatalf("AboutToShow(%d) sent LayoutUpdated before its reply", id)
+				}
+				if got := msg.Body[1].(int32); got != int32(id) {
+					t.Fatalf("AboutToShow(%d) sent LayoutUpdated for %d", id, got)
+				}
+				followed = true
+			}
+		}
+		return needUpdate, followed
+	}
+
+	if needUpdate, followed := aboutToShow(0); needUpdate || !followed {
+		t.Fatalf("empty menu: AboutToShow returned %v, followed with LayoutUpdated %v; want false, true", needUpdate, followed)
+	}
+
+	item, err := menu.AddChild(MenuItemLabel("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if needUpdate, followed := aboutToShow(0); !needUpdate || !followed {
+		t.Fatalf("changed menu: AboutToShow returned %v, followed with LayoutUpdated %v; want true, true", needUpdate, followed)
+	}
+
+	if err := callTimeout(menuObj, menuInter+".GetLayout", int32(0), int32(-1), []string{}).Err; err != nil {
+		t.Fatal(err)
+	}
+	if needUpdate, followed := aboutToShow(0); needUpdate || followed {
+		t.Fatalf("unchanged menu: AboutToShow returned %v, followed with LayoutUpdated %v; want false, false", needUpdate, followed)
+	}
+	if needUpdate, followed := aboutToShow(item.id); needUpdate || !followed {
+		t.Fatalf("item without children: AboutToShow returned %v, followed with LayoutUpdated %v; want false, true", needUpdate, followed)
 	}
 }
