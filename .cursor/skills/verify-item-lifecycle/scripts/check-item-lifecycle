@@ -17,10 +17,7 @@ MAX_RESTARTS=${MAX_RESTARTS:-1}
 # The property must hold with the FIX_CONSTANT TRUE and is expected to fail
 # with it FALSE. Remove an entry once the code is fixed and the check passes
 # the property with the fact the code now has.
-KNOWN_FINDINGS=(
-  RegisteredSurvivesWatcherRestart:WatchBeforeRegister
-  StillRegisteredWhileAnyWatcherUp:ReregistersOnWatcherLoss
-)
+KNOWN_FINDINGS=()
 
 PROPERTIES=(FailedNewClosesConn ExportBeforeRegister CloseTearsDown RegisteredSurvivesWatcherRestart StillRegisteredWhileAnyWatcherUp CloseJoinsWatch NoDeadlock)
 
@@ -71,7 +68,7 @@ flag() { FLAG_NAMES+=("$1"); printf -v "FLAG_$1" %s "$2"; }
 # TRUE when New defers a close-on-error after ConnectSessionBus, or both
 # post-connect error returns close the connection before returning.
 new_closes_conn_on_err() {
-  if [[ $(anchor item.go 'func New\(props \.\.\.ItemProp\) \(\*Item, error\) \{'"$BODY"'dbus\.ConnectSessionBus\(dbus\.WithIncomingInterceptor\(claimMenuReplies\)\)'"$BODY"'defer func\(\) \{'"$BODY"'if err != nil \{'"$BODY"'(?:item\.(?:conn\.)?Close|conn\.Close)\(\)') == TRUE ]]; then
+  if [[ $(anchor item.go 'func New\(props \.\.\.ItemProp\) \(\*Item, error\) \{'"$BODY"'dbus\.ConnectSessionBus\(dbus\.WithIncomingInterceptor\(claimReplies\)\)'"$BODY"'defer func\(\) \{'"$BODY"'if err != nil \{'"$BODY"'(?:item\.(?:conn\.)?Close|conn\.Close)\(\)') == TRUE ]]; then
     echo TRUE
     return
   fi
@@ -118,14 +115,14 @@ flag ReregistersOnWatcherRestart "$(reregisters_on_watcher_restart)"
 # New calls watchWatcher before export, or export calls it before
 # registerWithWatchers.
 flag WatchBeforeRegister "$( [[ $(anchor item.go 'func New\(props \.\.\.ItemProp\) \(\*Item, error\) \{'"$BODY"'item\.watchWatcher\(\)'"$BODY"'item\.export\(props\)') == TRUE || $(anchor item.go 'func \(item \*Item\) export\(props \[\]ItemProp\) error \{'"$BODY"'item\.watchWatcher\(\)'"$BODY"'item\.registerWithWatchers\(\)') == TRUE ]] && echo TRUE || echo FALSE)"
-flag ReregistersOnWatcherLoss "$( [[ $(anchor item.go 'func \(item \*Item\) onWatcherNameOwnerChanged\(sig \*dbus\.Signal\) \{'"$BODY"'if newOwner == "" \{\s*return\s*\}') == TRUE ]] && echo FALSE || echo TRUE)"
+flag ReregistersOnWatcherLoss "$( [[ $(anchor item.go 'func \(item \*Item\) onWatcherNameOwnerChanged\(sig \*dbus\.Signal\) \{'"$BODY"'if (?:[^\n]*; )?newOwner == "" \{\s*return\s*\}') == TRUE ]] && echo FALSE || echo TRUE)"
 flag CloseWaitsForWatch "$(anchor item.go 'func \(item \*Item\) Close\(\) error \{'"$BODY"'item\.watcherWG\.Wait\(\)')"
 
 # Assumptions the model's steps rest on. Each must hold, or the model no
 # longer describes the code.
 ASSUMPTIONS=()
 assume() { [[ $2 == TRUE ]] || ASSUMPTIONS+=("$1"); }
-assume "New connects with claimMenuReplies" "$(anchor item.go 'func New\(props \.\.\.ItemProp\) \(\*Item, error\) \{'"$BODY"'dbus\.ConnectSessionBus\(dbus\.WithIncomingInterceptor\(claimMenuReplies\)\)')"
+assume "New connects with claimReplies" "$(anchor item.go 'func New\(props \.\.\.ItemProp\) \(\*Item, error\) \{'"$BODY"'dbus\.ConnectSessionBus\(dbus\.WithIncomingInterceptor\(claimReplies\)\)')"
 assume "RequestName failure falls back to the unique name and initProtoData returns nil" "$(anchor item.go 'func \(item \*Item\) initProtoData\(\) error \{'"$BODY"'item\.conn\.RequestName\(item\.name, 0\)'"$BODY"'item\.name = item\.conn\.Names\(\)\[0\]'"$BODY"'\n\treturn nil\n\}')"
 assume "export tries freedesktop then kde, first success wins, and fails only if both fail" "$(all \
   "$(anchor item.go 'spaces\s+= \[\.\.\.\]string\{"freedesktop", "kde"\}')" \
@@ -138,7 +135,12 @@ assume "the handler returns once watcherDone is closed" "$(anchor item.go 'func 
 assume "Close closes watcherDone, and before any conn.Close" "$(all \
   "$(anchor item.go 'func \(item \*Item\) Close\(\) error \{'"$BODY"'close\(item\.watcherDone\)')" \
   "$(not "$(anchor item.go 'func \(item \*Item\) Close\(\) error \{'"$BODY"'item\.conn\.Close\(\)'"$BODY"'close\(item\.watcherDone\)')")")"
-assume "New runs watchWatcher after export" "$(anchor item.go 'item\.export\(props\)'"$BODY"'item\.watchWatcher\(\)')"
+# The model has watchWatcher in one of two places, chosen by
+# WatchBeforeRegister: in export right before registerWithWatchers, or in
+# New after export.
+assume "watchWatcher runs once, in export right before registerWithWatchers or in New after export" "$(all \
+  "$( [[ $(grep -c 'item\.watchWatcher()' "$ROOT/item.go") == 1 ]] && echo TRUE || echo FALSE)" \
+  "$( [[ $(anchor item.go 'func \(item \*Item\) export\(props \[\]ItemProp\) error \{'"$BODY"'\n\terr = item\.watchWatcher\(\)\n\tif err != nil \{\n[^\n]*\n\t\}\n\n\treturn item\.registerWithWatchers\(\)\n\}') == TRUE || $(anchor item.go 'item\.export\(props\)'"$BODY"'item\.watchWatcher\(\)') == TRUE ]] && echo TRUE || echo FALSE)")"
 assume "createMenu calls Menu.export" "$(anchor menu.go 'func \(item \*Item\) createMenu\(\) error \{'"$BODY"'item\.menu\.export\(\)')"
 
 echo "code facts (model constants):"
@@ -256,6 +258,18 @@ if [[ -z $ONLY ]]; then
     RegisteredSurvivesWatcherRestart) echo "PASS  RegisteredSurvivesWatcherRestart fails with ReregistersOnWatcherRestart FALSE, as it must" ;;
     none) echo "FAIL  RegisteredSurvivesWatcherRestart passes with ReregistersOnWatcherRestart FALSE, so the model no longer sees a missed re-register"; status=1 ;;
     *) echo "TOOL ERROR, see $OUT/RegisteredSurvivesWatcherRestart-without-reregister.out"; status=2 ;;
+  esac
+  r=$(run RegisteredSurvivesWatcherRestart-without-early-watch "WatchBeforeRegister=FALSE" RegisteredSurvivesWatcherRestart)
+  case $r in
+    RegisteredSurvivesWatcherRestart) echo "PASS  RegisteredSurvivesWatcherRestart fails with WatchBeforeRegister FALSE, as it must" ;;
+    none) echo "FAIL  RegisteredSurvivesWatcherRestart passes with WatchBeforeRegister FALSE, so the model no longer sees a restart before the watch"; status=1 ;;
+    *) echo "TOOL ERROR, see $OUT/RegisteredSurvivesWatcherRestart-without-early-watch.out"; status=2 ;;
+  esac
+  r=$(run StillRegisteredWhileAnyWatcherUp-without-loss "ReregistersOnWatcherLoss=FALSE" StillRegisteredWhileAnyWatcherUp)
+  case $r in
+    StillRegisteredWhileAnyWatcherUp) echo "PASS  StillRegisteredWhileAnyWatcherUp fails with ReregistersOnWatcherLoss FALSE, as it must" ;;
+    none) echo "FAIL  StillRegisteredWhileAnyWatcherUp passes with ReregistersOnWatcherLoss FALSE, so the model no longer sees a missed fallback"; status=1 ;;
+    *) echo "TOOL ERROR, see $OUT/StillRegisteredWhileAnyWatcherUp-without-loss.out"; status=2 ;;
   esac
   r=$(run CloseJoinsWatch-without-wait "CloseWaitsForWatch=FALSE" CloseJoinsWatch)
   case $r in

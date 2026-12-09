@@ -2,21 +2,21 @@
 (***************************************************************************)
 (* Item, watcher, and bus lifecycle for deedles.dev/tray.                  *)
 (*                                                                         *)
-(* New connects to the session bus with claimMenuReplies, requests a       *)
+(* New connects to the session bus with claimReplies, requests a           *)
 (* well-known name (or falls back to the unique name), exports the         *)
 (* StatusNotifierItem interfaces, properties, introspect data, and the     *)
 (* dbusmenu, may emit property signals from the initial SetProps, then     *)
 (* registers with org.freedesktop.StatusNotifierWatcher and, if that       *)
 (* fails, org.kde.StatusNotifierWatcher. First success wins. If both       *)
 (* fail, or any earlier export step fails, New returns an error and        *)
-(* closes the connection. After a successful register, New also            *)
-(* subscribes to NameOwnerChanged for both watcher names.                  *)
+(* closes the connection. Right before the register, export subscribes to  *)
+(* NameOwnerChanged for both watcher names (WatchBeforeRegister).          *)
 (*                                                                         *)
 (* After a successful New, the app can SetProps, the host can call         *)
 (* Activate, SecondaryActivate, ContextMenu, and Scroll, the watcher that  *)
 (* accepted the item can disappear and come back, and Close closes the     *)
-(* connection. When the watcher name is claimed again, the current code    *)
-(* calls RegisterStatusNotifierItem again.                                 *)
+(* connection. When a watcher name is claimed again or loses its owner,    *)
+(* the current code calls registerWithWatchers again.                      *)
 (*                                                                         *)
 (* File references are to the repo root: item.go, menu.go, and             *)
 (* statusnotifieritem.go. The constants other than the bounds are code     *)
@@ -90,8 +90,10 @@ LiveReg ==
 ExportedAll ==
   exportedIfaces /\ exportedProps /\ exportedIntrospect /\ exportedMenu
 
-\* New's error path after ConnectSessionBus. item.go New, the returns
-\* after initProtoData and export.
+(* New's error path after ConnectSessionBus. item.go New, the returns      *)
+(* after initProtoData and export, and the deferred item.Close: it closes  *)
+(* watcherDone if watchWatcher started the goroutine, which then exits on  *)
+(* its own step, and closes the connection.                                *)
 FailNew ==
   /\ pc' = "failed"
   /\ IF NewClosesConnOnErr
@@ -99,11 +101,12 @@ FailNew ==
           /\ nameKind' = "none"
           /\ registeredOn' = "none"
           /\ listed' = FALSE
-     ELSE UNCHANGED <<connOpen, nameKind, registeredOn, listed>>
+          /\ doneClosed' = watching
+     ELSE UNCHANGED <<connOpen, nameKind, registeredOn, listed, doneClosed>>
 
 \* ---------------- New (item.go) ----------------
 
-\* item.go New: dbus.ConnectSessionBus(dbus.WithIncomingInterceptor(claimMenuReplies))
+\* item.go New: dbus.ConnectSessionBus(dbus.WithIncomingInterceptor(claimReplies))
 ConnectOK ==
   /\ pc = "start"
   /\ pc' = "connected"
@@ -163,7 +166,7 @@ ExportIfacesFail ==
   /\ UNCHANGED <<exportedIfaces, exportedProps, exportedIntrospect,
                  exportedMenu, emittedBeforeReg, registerAttempted,
                  fdUp, kdeUp, restarts, propSets, hostCalls>>
-  /\ UNCHANGED watchVars
+  /\ UNCHANGED <<watching, watchState, missedEvent>>
 
 ExportPropsOK ==
   /\ pc = "ifaces"
@@ -180,7 +183,7 @@ ExportPropsFail ==
   /\ UNCHANGED <<exportedIfaces, exportedProps, exportedIntrospect,
                  exportedMenu, emittedBeforeReg, registerAttempted,
                  fdUp, kdeUp, restarts, propSets, hostCalls>>
-  /\ UNCHANGED watchVars
+  /\ UNCHANGED <<watching, watchState, missedEvent>>
 
 ExportIntrospectOK ==
   /\ pc = "props"
@@ -197,7 +200,7 @@ ExportIntrospectFail ==
   /\ UNCHANGED <<exportedIfaces, exportedProps, exportedIntrospect,
                  exportedMenu, emittedBeforeReg, registerAttempted,
                  fdUp, kdeUp, restarts, propSets, hostCalls>>
-  /\ UNCHANGED watchVars
+  /\ UNCHANGED <<watching, watchState, missedEvent>>
 
 \* menu.go createMenu: Menu.export of dbusmenu methods, props, and introspect.
 CreateMenuOK ==
@@ -215,7 +218,7 @@ CreateMenuFail ==
   /\ UNCHANGED <<exportedIfaces, exportedProps, exportedIntrospect,
                  exportedMenu, emittedBeforeReg, registerAttempted,
                  fdUp, kdeUp, restarts, propSets, hostCalls>>
-  /\ UNCHANGED watchVars
+  /\ UNCHANGED <<watching, watchState, missedEvent>>
 
 \* item.go export: the initial SetProps, which may emit NewTitle / NewIcon
 \* and the other property signals before any RegisterStatusNotifierItem call.
@@ -234,7 +237,7 @@ InitSetPropsFail ==
   /\ UNCHANGED <<exportedIfaces, exportedProps, exportedIntrospect,
                  exportedMenu, emittedBeforeReg, registerAttempted,
                  fdUp, kdeUp, restarts, propSets, hostCalls>>
-  /\ UNCHANGED watchVars
+  /\ UNCHANGED <<watching, watchState, missedEvent>>
 
 \* After a successful early register, New finishes once the export steps have.
 FinishEarlyReg ==
@@ -252,19 +255,40 @@ FinishEarlyReg ==
 \* RegisterStatusNotifierItem is tried after the initial SetProps when
 \* RegisterAfterExport is TRUE, and right after the name is acquired when
 \* it is FALSE.
-CanRegister ==
+RegisterPoint ==
   /\ ~registerAttempted
   /\ nameKind # "none"
   /\ IF RegisterAfterExport THEN pc = "inited" ELSE pc = "named"
 
-(* With WatchBeforeRegister the match and the goroutine exist before the  *)
-(* first register, so no watcher event is ever unwatched.                  *)
-WatchFirst ==
-  IF WatchBeforeRegister
-  THEN /\ watching' = TRUE
-       /\ watchState' = "running"
-       /\ UNCHANGED <<doneClosed, missedEvent>>
-  ELSE UNCHANGED watchVars
+\* With WatchBeforeRegister, watchWatcher has to succeed first.
+CanRegister == RegisterPoint /\ (WatchBeforeRegister => watching)
+
+(* item.go export with WatchBeforeRegister: watchWatcher right before      *)
+(* registerWithWatchers adds the NameOwnerChanged match for both watcher   *)
+(* names and starts serveWatcherWatch, so no watcher event after the       *)
+(* register is unwatched.                                                  *)
+WatchEarlyOK ==
+  /\ WatchBeforeRegister
+  /\ RegisterPoint
+  /\ ~watching
+  /\ watching' = TRUE
+  /\ watchState' = "running"
+  /\ UNCHANGED <<pc, connOpen, nameKind, exportedIfaces, exportedProps,
+                 exportedIntrospect, exportedMenu, emittedBeforeReg,
+                 registerAttempted, registeredOn, listed, fdUp, kdeUp,
+                 restarts, propSets, hostCalls, doneClosed, missedEvent>>
+
+\* AddMatchSignal fails there: export returns the error, and New's
+\* deferred Close runs. No goroutine was started.
+WatchEarlyFail ==
+  /\ WatchBeforeRegister
+  /\ RegisterPoint
+  /\ ~watching
+  /\ FailNew
+  /\ UNCHANGED <<exportedIfaces, exportedProps, exportedIntrospect,
+                 exportedMenu, emittedBeforeReg, registerAttempted,
+                 fdUp, kdeUp, restarts, propSets, hostCalls,
+                 watching, watchState, missedEvent>>
 
 \* First success wins: freedesktop, then kde. registerWithWatchers' loop over spaces.
 RegisterFDWins ==
@@ -274,7 +298,7 @@ RegisterFDWins ==
   /\ registeredOn' = "fd"
   /\ listed' = TRUE
   /\ pc' = IF RegisterAfterExport THEN "registered" ELSE "earlyreg"
-  /\ WatchFirst
+  /\ UNCHANGED watchVars
   /\ UNCHANGED <<connOpen, nameKind, exportedIfaces, exportedProps,
                  exportedIntrospect, exportedMenu, emittedBeforeReg,
                  fdUp, kdeUp, restarts, propSets, hostCalls>>
@@ -287,7 +311,7 @@ RegisterKDEWins ==
   /\ registeredOn' = "kde"
   /\ listed' = TRUE
   /\ pc' = IF RegisterAfterExport THEN "registered" ELSE "earlyreg"
-  /\ WatchFirst
+  /\ UNCHANGED watchVars
   /\ UNCHANGED <<connOpen, nameKind, exportedIfaces, exportedProps,
                  exportedIntrospect, exportedMenu, emittedBeforeReg,
                  fdUp, kdeUp, restarts, propSets, hostCalls>>
@@ -302,10 +326,12 @@ RegisterBothMiss ==
   /\ UNCHANGED <<exportedIfaces, exportedProps, exportedIntrospect,
                  exportedMenu, emittedBeforeReg, fdUp, kdeUp, restarts,
                  propSets, hostCalls>>
-  /\ UNCHANGED watchVars
+  /\ UNCHANGED <<watching, watchState, missedEvent>>
 
-\* item.go New: watchWatcher after export. It adds the NameOwnerChanged
-\* match for both watcher names and starts serveWatcherWatch.
+(* Without WatchBeforeRegister, item.go New calls watchWatcher after       *)
+(* export: it adds the NameOwnerChanged match for both watcher names and   *)
+(* starts serveWatcherWatch. With it, the watch already runs, and this     *)
+(* step is New returning.                                                  *)
 WatchOK ==
   /\ pc = "registered"
   /\ pc' = "ready"
@@ -323,7 +349,8 @@ WatchFail ==
   /\ FailNew
   /\ UNCHANGED <<exportedIfaces, exportedProps, exportedIntrospect,
                  exportedMenu, emittedBeforeReg, registerAttempted,
-                 fdUp, kdeUp, restarts, propSets, hostCalls, watchVars>>
+                 fdUp, kdeUp, restarts, propSets, hostCalls,
+                 watching, watchState, missedEvent>>
 
 \* ---------------- After New returns ----------------
 
@@ -452,7 +479,7 @@ WatchExit ==
                  registerAttempted, registeredOn, listed, fdUp, kdeUp,
                  restarts, propSets, hostCalls, watching, doneClosed, missedEvent>>
 
-(* item.go Close, in closeOnce: close(watcherDone), RemoveSignal, then    *)
+(* item.go Close, in closeOnce: close(watcherDone), RemoveSignal, then     *)
 (* item.conn.Close(). Behavior of other calls after Close is undefined and *)
 (* is not modeled.                                                         *)
 CloseItem ==
@@ -526,6 +553,8 @@ Next ==
   \/ RegisterFDWins
   \/ RegisterKDEWins
   \/ RegisterBothMiss
+  \/ WatchEarlyOK
+  \/ WatchEarlyFail
   \/ WatchOK
   \/ WatchFail
   \/ AppSetProps
