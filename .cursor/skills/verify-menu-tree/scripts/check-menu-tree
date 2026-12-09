@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Explores every sequence of menu tree calls up to the bound against the
+# real code and checks the tree invariants in SKILL.md.
+# usage: check-menu-tree [--only PROPERTY]
+set -euo pipefail
+export FV_MAX_DEPTH=${MAX_DEPTH:-7} FV_MAX_ITEMS=${MAX_ITEMS:-3}
+ROOT=$(git rev-parse --show-toplevel)
+exec "$ROOT/.cursor/fv/fv-harness" verify-menu-tree TestFVMenuTree "$@"

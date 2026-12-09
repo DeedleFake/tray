@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Model-checks model/MenuReplies.tla with TLC: how godbus and the tray
+# answer one method call while SetProps emits. The code-fact constants
+# are read from claimMenuReplies, reply, reply2, send, the replying
+# methods' return shapes, and the godbus source in the module cache.
+# usage: check-menu-replies [--only PROPERTY]
+set -euo pipefail
+
+SKILL=verify-menu-replies
+MODULE=MenuReplies
+BOUNDS=("MaxWrites=${MAX_WRITES:-2}")
+PROPERTIES=(AtMostOneAnswer ExactlyOneAnswerWhenExpected NoReplyWhenCallerOptedOut ReplyPrecedesLaterSignals)
+KNOWN_FINDINGS=()
+# Each code fact must matter: with it FALSE, a property must fail.
+CONTROLS=(
+  NoReplyWhenCallerOptedOut:ClaimSkipsNoReply=FALSE
+  ExactlyOneAnswerWhenExpected:ClaimChecksPath=FALSE
+  ExactlyOneAnswerWhenExpected:ClaimChecksIface=FALSE
+  ExactlyOneAnswerWhenExpected:ClaimChecksMember=FALSE
+  ExactlyOneAnswerWhenExpected:ClaimSetsOwed=FALSE
+  NoReplyWhenCallerOptedOut:SendChecksOwed=FALSE
+  ExactlyOneAnswerWhenExpected:RepliesViaReply=FALSE
+  ReplyPrecedesLaterSignals:ReplyUnderLock=FALSE
+  ExactlyOneAnswerWhenExpected:GodbusInterceptsFirst=FALSE
+  AtMostOneAnswer:GodbusSuccessHonorsFlag=FALSE
+)
+ONLY=
+if [[ ${1:-} == --only ]]; then
+  ONLY=${2:?usage: check-menu-replies [--only PROPERTY]}
+fi
+
+# shellcheck source=../../../fv/tlc.sh
+source "$(git rev-parse --show-toplevel)/.cursor/fv/tlc.sh"
+
+claim="func claimMenuReplies\(msg \*dbus\.Message\) \{$BODY"
+flag ClaimSkipsNoReply "$(anchor dbusmenu.go "$claim"'msg\.Flags&dbus\.FlagNoReplyExpected != 0 \{\s*return\s*\}')"
+flag ClaimChecksPath "$(anchor dbusmenu.go "$claim"'if path != menuPath \{\s*return\s*\}')"
+flag ClaimChecksIface "$(anchor dbusmenu.go "$claim"'if iface, ok := msg\.Headers\[dbus\.FieldInterface\]\.Value\(\)\.\(string\); ok && iface != menuInter \{\s*return\s*\}')"
+flag ClaimChecksMember "$(anchor dbusmenu.go "$claim"'if !replyingMethods\.Contains\(member\) \{\s*return\s*\}')"
+flag ClaimSetsOwed "$(anchor dbusmenu.go "$claim"'msg\.Flags \|= (?:dbus\.FlagNoReplyExpected \| flagReplyOwed|flagReplyOwed \| dbus\.FlagNoReplyExpected)\n\}')"
+
+gate='if call\.Flags&flagReplyOwed != 0 \{\s*menu\.send\('
+flag SendChecksOwed "$(
+  if [[ $(anchor dbusmenu.go 'func \(menu \*dbusmenu\) send\(call dbus\.Message[^\n]*\{\s*if call\.Flags&flagReplyOwed == 0 \{\s*return\s*\}') == TRUE ]]; then
+    echo TRUE
+  else
+    all "$(anchor dbusmenu.go 'func reply\[[^\n]*\{\s*'"$gate")" "$(anchor dbusmenu.go 'func reply2\[[^\n]*\{\s*'"$gate")"
+  fi)"
+
+shapes=$(cd "$ROOT" && go run ./.cursor/skills/verify-menu-replies/scripts/reply-shapes/main.go .) || die "reply-shapes failed"
+echo "replying methods:"
+echo "${shapes//method /  }"
+[[ -n $shapes ]] || die "reply-shapes found no replying methods"
+flag RepliesViaReply "$(grep -q 'via-reply=false' <<<"$shapes" && echo FALSE || echo TRUE)"
+flag ReplyUnderLock "$(grep -q 'locked=false' <<<"$shapes" && echo FALSE || echo TRUE)"
+
+GODBUS=$(godbus_dir)
+flag GodbusInterceptsFirst "$(anchor "$GODBUS/conn.go" 'if conn\.inInt != nil \{\s*conn\.inInt\(msg\)\s*\}(?:(?!\n\}\n).)*?case TypeMethodCall:\s*go conn\.handleCall\(msg\)')"
+flag GodbusSuccessHonorsFlag "$(anchor "$GODBUS/export.go" 'ret, err := m\.Call\(args\.\.\.\)\s*if err != nil \{\s*conn\.sendError\(err, sender, serial\)\s*return\s*\}\s*if msg\.Flags&FlagNoReplyExpected == 0 \{')"
+
+# Steps the model rests on that are not constants.
+assume "New connects with claimMenuReplies as the incoming interceptor" "$(anchor item.go 'dbus\.ConnectSessionBus\(dbus\.WithIncomingInterceptor\(claimMenuReplies\)\)')"
+assume "replyingMethods is every exported method taking a dbus.Message" "$(anchor dbusmenu.go 'var replyingMethods = methodsTaking\(reflect\.TypeFor\[\*dbusmenu\]\(\), reflect\.TypeFor\[dbus\.Message\]\(\)\)')"
+assume "godbus sends decode and call errors with sendError, which ignores the flags" "$(all \
+  "$(anchor "$GODBUS/export.go" 'args, err := conn\.decodeArguments\(m, sender, msg\)\s*if err != nil \{\s*conn\.sendError\(err, sender, serial\)')" \
+  "$(not "$(anchor "$GODBUS/conn.go" 'func \(conn \*Conn\) sendError\((?:(?!\n\}\n).)*?FlagNoReplyExpected')")")"
+assume "SetProps emits ItemsPropertiesUpdated while it holds menu.m" "$(anchor menuitem.go 'func \(item \*MenuItem\) SetProps\([^\n]*\{'"$BODY"'defer item\.menu\.lock\(\)\(\)'"$BODY"'emitPropertiesUpdated')"
+
+tlc_main

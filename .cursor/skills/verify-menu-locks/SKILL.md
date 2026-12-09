@@ -1,6 +1,6 @@
 ---
 name: verify-menu-locks
-description: Model-check that deedles.dev/tray's Menu.m and MenuItem.m locks can never deadlock, using a TLA+ model of Go's sync.RWMutex with app goroutines calling the Menu and MenuItem API while godbus serves GetLayout, GetGroupProperties, GetProperty, Event, AboutToShow, and AboutToShowGroup on goroutines of their own. Code shapes are read from every lock site in the package, and any lock site the model does not know stops the run. Use when a change adds, removes, moves, or reorders a Lock, RLock, Unlock, RUnlock, or lock() call, calls a locking method from code that holds a lock, changes when a MenuEventHandler or prop callback runs, changes where a menu method writes its reply or what claimMenuReplies does, or bumps godbus, or when running /verify-menu-locks.
+description: Model-check that deedles.dev/tray's Menu.m and MenuItem.m locks can never deadlock, using a TLA+ model of Go's sync.RWMutex with app goroutines calling the Menu and MenuItem API while godbus serves GetLayout, GetGroupProperties, GetProperty, Event, AboutToShow, and AboutToShowGroup on goroutines of their own. Code shapes are read from every lock site in the package, and any lock site the model does not know stops the run. A go/ast check also confirms that every function touching a menu tree field runs under Menu.m. Use when a change adds, removes, moves, or reorders a Lock, RLock, Unlock, RUnlock, or lock() call, calls a locking method from code that holds a lock, reads or writes MenuItem.parent or children, changes when a MenuEventHandler or prop callback runs, changes where a menu method writes its reply or what claimMenuReplies does, or bumps godbus, or when running /verify-menu-locks.
 ---
 
 # Verify menu locks
@@ -17,13 +17,15 @@ From the repo root:
 .cursor/skills/verify-menu-locks/scripts/check-menu-locks
 ```
 
-It needs Java 11 or newer, `perl`, and `curl`. Without a system Java, `mise exec java@temurin-21 -- <command>` works. The first run downloads `tla2tools.jar` 1.8.0 to `~/.cache/deedles-tray/` and checks its sha256. 1.8.0 is a prerelease, and upstream sometimes replaces its jar. If a fresh download fails the check, compare its sha256 with the digest GitHub shows for the release asset, then update `TLA_SHA256` in both check scripts. `verify-menu-sync` uses the same copy. Set `TLA2TOOLS_JAR` to use another copy. A run takes about 6 seconds. `TLC_WORKERS=2` limits the cores it uses. CI runs it in the `formal verification` job of `.github/workflows/test.yml`.
+It needs Java 11 or newer, Go, `perl`, and `curl`. Without a system Java, `mise exec java@temurin-21 -- <command>` works. The first run downloads `tla2tools.jar` 1.8.0 to `~/.cache/deedles-tray/` and checks its sha256. 1.8.0 is a prerelease, and upstream sometimes replaces its jar. If a fresh download fails the check, compare its sha256 with the digest GitHub shows for the release asset, then update `TLA_SHA256` in this script, in `verify-item-lifecycle`'s script, and in `.cursor/fv/tlc.sh`, which the other TLA+ skills share. They all use the same copy. Set `TLA2TOOLS_JAR` to use another copy. A run takes about 6 seconds. `TLC_WORKERS=2` limits the cores it uses. Formal checks are not part of CI. Run the script locally after changing the covered code.
 
 To check one property alone:
 
 ```bash
 .cursor/skills/verify-menu-locks/scripts/check-menu-locks --only NoDeadlock
 ```
+
+`--only TreeFieldsUnderMenuLock` runs the tree-field check alone and skips TLC.
 
 Output goes to `.cursor/skills/verify-menu-locks/out/`, which git ignores.
 
@@ -39,6 +41,14 @@ Each property is an invariant over every reachable state.
 | `HandlerRunsUnlocked` | An app's `MenuEventHandler` runs with no menu lock held. | A click handler that changes the menu, for example with `SetProps`, waits on a lock its own goroutine holds. |
 
 `TypeOK` and `NoLockLeft` always run with them. `NoLockLeft` says a goroutine that finished its call holds no lock.
+
+After TLC, the script runs one more check on the code itself:
+
+| Property | Plain meaning | Harm when broken |
+|---|---|---|
+| `TreeFieldsUnderMenuLock` | Every function that reads or writes `parent` or `children` holds `Menu.m`, or is unexported and only called from functions that hold it. | The tree fields are guarded by `Menu.m` alone. A read or write without it races with every tree change, and the model's assumption that tree reads happen at the step that takes `Menu.m` no longer holds. |
+
+`scripts/tree-fields` reads the package with `go/ast` and prints the functions it found. A function that touches a tree field without the lock, or an exported one that relies on its callers, fails the check.
 
 ## Bounds and assumptions
 
@@ -69,9 +79,10 @@ The script stops with `MODEL STALE` when the code no longer matches the model:
 
 These are assumptions the script cannot read from the code:
 
+- Changes to the menu tree happen under `Menu.m`, and so do all reads of it, so the model makes a function's tree reads and writes at the step that takes `Menu.m`. `TreeFieldsUnderMenuLock` checks the first half of this on the code.
+
 - godbus runs each method call on its own goroutine (`go conn.handleCall(msg)` in godbus `conn.go`), and its reading goroutine takes no menu lock. That goroutine runs the incoming interceptor, `claimMenuReplies`, before it starts the call's goroutine.
 - `conn.Emit`, `conn.Send`, and godbus writing a reply take `outputHandler.closed.lck` for reading and then `outputHandler.sendLck`, and nothing else, and they release both after the write (godbus `sendAndIfClosed`). Only `Conn.Close` writes `closed.lck`, and the menu never calls it under a lock. So these are not steps in the model. A write that never finishes, for example because the bus stops reading, would hold whatever menu locks the caller holds. That includes `Menu.m` in `SetProps` while it emits, and in `GetLayout`, `GetGroupProperties`, and `GetProperty` while they send their reply. The model assumes every write finishes.
-- Changes to the menu tree happen under `Menu.m`, and so do all reads of it. So the model makes a function's tree reads and writes at the step that takes `Menu.m`.
 - The modeled `MenuEventHandler` calls `SetProps` on its own item. A handler that calls something else runs the same way, with nothing held.
 - `prop.Properties` locks, used by `Item.SetProps` and the `Menu` property getters, are never taken while a menu lock is held. They are separate from this model.
 - `AppendChild` and `MoveBefore` reject a move that would put an item under itself or a descendant after taking `Menu.m` and before taking any item lock. This model does not include those attempts as their own steps; they take the same locks as other early returns under `Menu.m`.
@@ -80,6 +91,7 @@ These are assumptions the script cannot read from the code:
 
 - `PASS` lists every property that held in every reachable state.
 - `FAIL <property>` means a break. The script prints the steps in the code's words, one line per step, with the file and statement each comes from. Then it shows what each goroutine holds and which step it is stuck on. The full TLC trace is in `out/main.out`, and `scripts/explain-trace out/main.trace.json` prints the short form again.
+- `FAIL  TreeFieldsUnderMenuLock` lists the functions that touch `parent` or `children` without `Menu.m`. Take the lock, or call the function only from code that holds it.
 - `MODEL STALE` means a lock site changed in a way the model does not describe. See the next section.
 - `TOOL ERROR` means TLC did not finish. Read `out/main.out`. It is usually a model syntax or type error.
 
@@ -126,18 +138,30 @@ Each step in the model carries an `at` string naming the statement it comes from
 | `ShowProg`, `ShowGroupProg` | `dbusmenu.AboutToShow` and `AboutToShowGroup` |
 | `Step` | `sync.RWMutex` `Lock`, `RLock`, `Unlock`, and `RUnlock` in Go's `src/sync/rwmutex.go` |
 
+## Break tests
+
+| Mutation | Fails |
+|---|---|
+| `MenuItem.SetProps` locks its item before `item.menu.lock()` | `MenuLockedFirst` |
+| `MenuItem.Label` reads `item.parent` under its item lock only | `TreeFieldsUnderMenuLock` |
+| `MenuItem.AddChild` locks its item before `item.menu.lock()` | `MenuLockedFirst`, and `NoDeadlock` with `--only NoDeadlock` |
+| `dbusmenu.event` holds `menu.m.RLock()` around the handler | `NoRecursiveRead`, and `HandlerRunsUnlocked` with `--only HandlerRunsUnlocked` |
+| `AboutToShowGroup` calls `AboutToShow` while it holds the read lock | `NoRecursiveRead` |
+
+TLC stops at the first invariant a state breaks, so a property that fails later on the same path shows up only when run alone with `--only`.
+
 ## Findings
 
 None. The current code passes every property within the bounds above.
 
 ## Keep it in step with the code
 
-Sync commit: `8284dd0` (the model was last confirmed to describe the covered code at this commit)
+Sync commit: `22acd23` (the model was last confirmed to describe the covered code at this commit)
 
 Covered code:
 
 - `menu.go`: `Menu.lock`, `Menu.updateLayout`, `ItemMenuHandler`
-- `menuitem.go`: `Menu.AddChild`, `MenuItem.AddChild`, `MenuItem.Remove`, `appendChild`, `MenuItem.MoveBefore`, `MenuItem.SetProps`, `MenuItem.lock`, `MenuItem.getParent`, the `MenuItem` getters
+- `menuitem.go`: every function that reads or writes `parent` or `children`, `Menu.AddChild`, `MenuItem.AddChild`, `MenuItem.Remove`, `appendChild`, `MenuItem.MoveBefore`, `MenuItem.SetProps`, `MenuItem.lock`, `MenuItem.getParent`, the `MenuItem` getters
 - `dbusmenu.go`: `GetLayout`, `buildLayout`, `buildChildren`, `GetGroupProperties`, `GetProperty`, `getHandler`, `event`, `Event`, `EventGroup`, `AboutToShow`, `AboutToShowGroup`, `claimMenuReplies`, `reply`, `reply2`, `dbusmenu.send`
 - `item.go`: `Item.SetProps`, for when prop callbacks run, and `New`, for the connection options
 - `go.mod`: the `github.com/godbus/dbus/v5` version

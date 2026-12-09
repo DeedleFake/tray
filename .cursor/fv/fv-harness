@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Runs a skill's Go harness against the real package code. The harness
+# files live under .cursor/skills/<skill>/harness and are added to the
+# package with go test -overlay, so the repo's go test ./... never builds
+# them. The shared explorer is .cursor/fv/fv_explore_test.go.
+#
+# usage: fv-harness SKILL TEST [--only PROPERTY]
+set -euo pipefail
+
+SKILL=${1:?usage: fv-harness SKILL TEST [--only PROPERTY]}
+TEST=${2:?usage: fv-harness SKILL TEST [--only PROPERTY]}
+shift 2
+if [[ ${1:-} == --only ]]; then
+  export FV_ONLY=${2:?usage: fv-harness SKILL TEST [--only PROPERTY]}
+fi
+
+ROOT=$(git rev-parse --show-toplevel)
+SKILL_DIR="$ROOT/.cursor/skills/$SKILL"
+SHARED="$ROOT/.cursor/fv/fv_explore_test.go"
+OUT="$SKILL_DIR/out"
+
+die() { echo "error: $*" >&2; exit 2; }
+command -v go >/dev/null || die "go not found. Install the Go version in go.mod."
+
+rm -rf "$OUT" && mkdir -p "$OUT"
+
+# Every harness file maps to the same name in the package directory.
+files=("$SHARED")
+for f in "$SKILL_DIR"/harness/*_test.go; do
+  [[ $f == "$SHARED" ]] || files+=("$f")
+done
+{
+  printf '{"Replace":{'
+  sep=
+  for f in "${files[@]}"; do
+    printf '%s"%s/%s":"%s"' "$sep" "$ROOT" "$(basename "$f")" "$f"
+    sep=,
+  done
+  printf '}}\n'
+} >"$OUT/overlay.json"
+
+for f in "${files[@]}"; do
+  [[ ! -e "$ROOT/$(basename "$f")" ]] || die "$(basename "$f") already exists in the package; rename the harness file."
+done
+
+start=$SECONDS
+set +e
+(cd "$ROOT" && go test -overlay "$OUT/overlay.json" -timeout "${FV_TIMEOUT:-10m}" -run "^$TEST\$" -count=1 -v .) >"$OUT/run.out" 2>&1
+code=$?
+set -e
+grep -vP '^(=== RUN|--- (PASS|FAIL)|PASS$|FAIL$|ok\s|FAIL\t)' "$OUT/run.out" || true
+if grep -qE '\[build failed\]|\[setup failed\]|^# deedles.dev/tray' "$OUT/run.out"; then
+  echo "TOOL ERROR: the harness did not build; see $OUT/run.out"
+  exit 2
+fi
+if grep -q '^panic: test timed out' "$OUT/run.out"; then
+  echo "FAIL  a call did not return within ${FV_TIMEOUT:-10m}; see $OUT/run.out for the stuck goroutine"
+  exit 1
+fi
+if ! grep -q 'distinct states' "$OUT/run.out"; then
+  echo "TOOL ERROR: the explorer did not finish; see $OUT/run.out"
+  exit 2
+fi
+echo "explored in $((SECONDS - start))s"
+
+# Coverage drift: covered code changed since the sync commit in SKILL.md.
+sync=$(sed -n 's/^Sync commit: `\([0-9a-f]*\)`.*/\1/p' "$SKILL_DIR/SKILL.md")
+covered=$(sed -n 's/^- `\([^`]*\)`:.*/\1/p' "$SKILL_DIR/SKILL.md" | sort -u)
+if [[ -n $sync ]] && git -C "$ROOT" cat-file -e "$sync^{commit}" 2>/dev/null; then
+  # shellcheck disable=SC2086
+  drift=$(cd "$ROOT" && git diff --name-only "$sync" -- $covered)
+  if [[ -n $drift ]]; then
+    echo "covered code changed since sync commit $sync, so recheck the harness against it:"
+    echo "$drift" | sed 's/^/  /'
+  fi
+else
+  echo "warning: sync commit '$sync' from SKILL.md is not in this clone; cannot check coverage drift."
+fi
+
+[[ $code == 0 ]] && exit 0 || exit 1

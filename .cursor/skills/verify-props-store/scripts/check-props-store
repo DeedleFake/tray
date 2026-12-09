@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Model-checks model/PropsStore.tla with TLC: the item and menu property
+# stores in props.go behind Item.SetProps, with a host reading them. The
+# code-fact constants are read from both stores' commit, Get, and GetAll,
+# and from Item.SetProps.
+# usage: check-props-store [--only PROPERTY]
+set -euo pipefail
+
+SKILL=verify-props-store
+MODULE=PropsStore
+BOUNDS=("MaxWriters=${MAX_WRITERS:-2}" "MaxGets=${MAX_GETS:-2}")
+PROPERTIES=(NoLostUpdate GetSeesCurrentSnapshot ChangedSignalsConverge GetReplyNotStale SignalGetSeesCommit)
+# Properties the current code is known to break, as PROPERTY:FIX_CONSTANT.
+# See Findings in SKILL.md.
+KNOWN_FINDINGS=(
+  ChangedSignalsConverge:EmitUnderMu
+  GetReplyNotStale:RepliesOrdered
+)
+CONTROLS=(
+  NoLostUpdate:MergeUnderLock=FALSE
+  NoLostUpdate:StoresMerged=FALSE
+  GetSeesCurrentSnapshot:FreshCachePerCommit=FALSE
+  SignalGetSeesCommit:SignalAfterCommit=FALSE
+)
+ONLY=
+if [[ ${1:-} == --only ]]; then
+  ONLY=${2:?usage: check-props-store [--only PROPERTY]}
+fi
+
+# shellcheck source=../../../fv/tlc.sh
+source "$(git rev-parse --show-toplevel)/.cursor/fv/tlc.sh"
+
+# commit_body STORE: the body of STORE's commit method.
+commit_body() {
+  perl -0777 -ne 'print $1 if /func \(p \*'"$1"'\) commit\([^\n]*\{\n((?:(?!\n\}\n).)*)\n\}/s' "$ROOT/props.go"
+}
+# both REGEX: TRUE when REGEX matches both stores' commit bodies.
+both() {
+  local s r=TRUE
+  for s in itemPropsStore menuPropsStore; do
+    commit_body "$s" | perl -0777 -ne "exit(/$1/s ? 0 : 1)" || r=FALSE
+  done
+  echo "$r"
+}
+# either REGEX: TRUE when REGEX matches either store's commit body.
+either() {
+  local s
+  for s in itemPropsStore menuPropsStore; do
+    commit_body "$s" | perl -0777 -ne "exit(/$1/s ? 0 : 1)" && { echo TRUE; return; }
+  done
+  echo FALSE
+}
+[[ -n $(commit_body itemPropsStore) && -n $(commit_body menuPropsStore) ]] || die "cannot find both commit methods in props.go"
+
+flag MergeUnderLock "$(both '^\tp\.mu\.Lock\(\)\n\tcur := p\.state\.Load\(\)\n.*\tp\.state\.Store\(merged\)\n\tp\.mu\.Unlock\(\)\n')"
+flag StoresMerged "$(both 'merged := &\w+State\{.*\tp\.state\.Store\(merged\)\n')"
+flag FreshCachePerCommit "$(all "$(both 'merged := &\w+State\{')" "$(not "$(either 'allCache')")")"
+flag EmitUnderMu "$(both 'p\.conn\.Emit\(.*p\.mu\.Unlock\(\)')"
+flag RepliesOrdered "$(all \
+  "$(anchor props.go 'func \(p \*itemPropsStore\) Get\(\w+ dbus\.Message')" \
+  "$(anchor props.go 'func \(p \*menuPropsStore\) Get\(\w+ dbus\.Message')")"
+flag SignalAfterCommit "$(anchor item.go 'func \(item \*Item\) SetProps\(props \.\.\.ItemProp\) error \{'"$BODY"'item\.props\.commit\('"$BODY"'item\.menu\.props\.commit\('"$BODY"'item\.emitSignal\(')"
+
+# Steps the model rests on that are not constants.
+assume "Get and GetAll load the snapshot and read allCache from it" "$(all \
+  "$(anchor props.go 'func \(p \*itemPropsStore\) Get\([^\n]*\{'"$BODY"'s := p\.state\.Load\(\)\s*if cached := s\.allCache\.Load\(\); cached != nil')" \
+  "$(anchor props.go 'func \(p \*menuPropsStore\) Get\([^\n]*\{'"$BODY"'s := p\.state\.Load\(\)\s*if cached := s\.allCache\.Load\(\); cached != nil')" \
+  "$(anchor props.go 'func \(p \*itemPropsStore\) GetAll\([^\n]*\{'"$BODY"'return p\.state\.Load\(\)\.all\(\), nil')" \
+  "$(anchor props.go 'func \(p \*menuPropsStore\) GetAll\([^\n]*\{'"$BODY"'return p\.state\.Load\(\)\.all\(\), nil')")"
+assume "all() fills allCache from its own snapshot" "$(all \
+  "$(anchor props.go 'func \(s \*itemState\) all\(\)[^\n]*\{'"$BODY"'s\.allCache\.Store\(&m\)')" \
+  "$(anchor props.go 'func \(s \*menuState\) all\(\)[^\n]*\{'"$BODY"'s\.allCache\.Store\(&m\)')")"
+assume "commit and the getters are the only writers and readers of state" "$(not "$(anchor props.go '\.state\.Store\((?!merged\)|default)')")"
+assume "Item.SetProps is the only caller of commit" "$( [[ $(cd "$ROOT" && grep -h 'props\.commit(' ./*.go | grep -vc '_test.go') == 2 ]] && echo TRUE || echo FALSE)"
+
+tlc_main

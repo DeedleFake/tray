@@ -7,7 +7,7 @@
 set -euo pipefail
 
 TLA_VERSION=1.8.0
-TLA_SHA256=fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713
+TLA_SHA256=28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b
 GODBUS_VERSION=v5.2.4
 
 # Model bounds. SKILL.md explains what each one covers.
@@ -155,8 +155,10 @@ expected=("${PROPERTIES[@]}")
 
 status=0
 start=$SECONDS
-result=$(run main "${expected[@]}")
+result=skip
+[[ $ONLY == TreeFieldsUnderMenuLock ]] || result=$(run main "${expected[@]}")
 case $result in
+  skip) ;;
   none) echo "PASS  ${expected[*]}" ;;
   tool-error) echo "TOOL ERROR, see $OUT/main.out"; status=2 ;;
   *) echo "FAIL  $result"
@@ -165,6 +167,23 @@ case $result in
      status=1 ;;
 esac
 echo "model checked in $((SECONDS - start))s"
+
+# TreeFieldsUnderMenuLock: the model makes tree reads and writes at the
+# step that takes Menu.m, which is only true if every function that
+# touches parent or children runs with Menu.m held.
+if [[ -z $ONLY || $ONLY == TreeFieldsUnderMenuLock ]]; then
+  if fields=$(cd "$ROOT" && go run ./.cursor/skills/verify-menu-locks/scripts/tree-fields/main.go . 2>&1); then
+    echo "PASS  TreeFieldsUnderMenuLock ($(wc -l <<<"$fields") functions touch parent or children)"
+  elif grep -q ' uncovered$' <<<"$fields"; then
+    echo "FAIL  TreeFieldsUnderMenuLock: these functions touch parent or children without Menu.m:"
+    grep ' uncovered$' <<<"$fields" | sed 's/ uncovered$//; s/^/  /'
+    [[ $status == 0 ]] && status=1
+  else
+    echo "TOOL ERROR, tree-fields failed:"
+    echo "$fields" | sed 's/^/  /'
+    status=2
+  fi
+fi
 
 # Coverage drift: covered code changed since the sync commit in SKILL.md.
 sync=$(sed -n 's/^Sync commit: `\([0-9a-f]*\)`.*/\1/p' "$SKILL_DIR/SKILL.md")
