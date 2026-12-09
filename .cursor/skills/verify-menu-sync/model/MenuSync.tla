@@ -3,21 +3,38 @@
 (* How a desktop tray host keeps its copy of a deedles.dev/tray menu in    *)
 (* step with the app's Menu. The app changes the menu through the Menu and *)
 (* MenuItem methods. Each of those runs under Menu.m and emits its         *)
-(* signals before it unlocks, so each is one step here. The host is the    *)
-(* GNOME AppIndicator extension's DBusClient (dbusMenu.js) with its menu   *)
-(* open: LayoutUpdated cancels any GetLayout in flight and sends           *)
-(* GetLayout(0, -1). ItemsPropertiesUpdated patches items it already       *)
-(* knows. A GetLayout reply replaces its whole copy, properties included,  *)
-(* and asks GetGroupProperties for the items that are new to it.           *)
+(* signals before it unlocks, so each is one step here.                    *)
+(*                                                                         *)
+(* The host is one of three, chosen at the start:                          *)
+(*  - "gnome-open": the GNOME AppIndicator extension's DBusClient          *)
+(*    (dbusMenu.js) with its menu open. LayoutUpdated cancels any          *)
+(*    GetLayout in flight and sends GetLayout(0, -1).                      *)
+(*    ItemsPropertiesUpdated patches items it already knows. A GetLayout   *)
+(*    reply replaces its whole copy, properties included, and asks         *)
+(*    GetGroupProperties for the items that are new to it.                 *)
+(*  - "gnome-closed": the same client with its menu closed. While closed   *)
+(*    with a non-empty root, it only flags LayoutUpdated and               *)
+(*    ItemsPropertiesUpdated. Opening refetches the layout if flagged,     *)
+(*    else every known item's properties, and sends AboutToShow(0), which  *)
+(*    requests a layout when it returns true.                              *)
+(*  - "qt": Plasma's libdbusmenuqt DBusMenuImporter for the root menu.     *)
+(*    Opening sends AboutToShow(0). A true reply, or an empty menu, marks  *)
+(*    the root as refreshed by AboutToShow and refreshes it; the next      *)
+(*    LayoutUpdated for the root only clears that mark. Other              *)
+(*    LayoutUpdated signals refresh. A refresh is modeled as               *)
+(*    GetLayout(0, -1), which can only help the host converge.             *)
+(*                                                                         *)
+(* Menu.dirty is modeled because AboutToShow returns whether it holds the  *)
+(* id: updateLayout and emitPropertiesUpdated add the parent they name,    *)
+(* GetLayout's buildChildren removes each node it walks, and               *)
+(* removeSubtree removes removed items.                                    *)
 (*                                                                         *)
 (* App calls are allowed on a held *MenuItem pointer after Remove, as the  *)
-(* Go API allows. Remove is not recursive, does not clear item.parent,     *)
-(* and AppendChild/MoveBefore may put a removed id back into a live        *)
-(* children list without putting it back into Menu.nodes, unless the       *)
-(* matching code-fact constant says the code now does otherwise.           *)
-(* AppendChild and MoveBefore also attempt moves that would create a       *)
-(* cycle. When RejectCycleMoves is TRUE, those attempts leave the tree     *)
-(* unchanged; when it is FALSE, the move happens and the tree can cycle.   *)
+(* Go API allows. The tree code-fact constants (RemoveLeavesOrphans,       *)
+(* RemovedKeepsParent, ParentMustBeLive, RestoreRemovedToNodes,            *)
+(* RejectCycleMoves) say how Remove, AddChild, AppendChild, and MoveBefore *)
+(* treat removed items and cycle moves; verify-menu-tree checks those      *)
+(* rules on the real code, so here they only shape the reachable trees.   *)
 (*                                                                         *)
 (* File references are to the repo root. "godbus" is                      *)
 (* github.com/godbus/dbus/v5 at the version in go.mod.                     *)
@@ -28,6 +45,8 @@ CONSTANTS
   MaxItems,  \* ids Menu.newItem hands out
   MaxOps,    \* app calls into the Menu and MenuItem API
   MaxLabel,  \* label values per item
+  MaxOpens,  \* times the host opens its menu (gnome-closed and qt)
+  HostKinds, \* the hosts to check, a subset of {"gnome-open", "gnome-closed", "qt"}
   \* Code facts. scripts/check-menu-sync reads each one from the code.
   LateReply,               \* GetLayout and GetGroupProperties leave their reply to godbus,
                            \* which writes it after the deferred Menu.m unlock
@@ -42,8 +61,8 @@ CONSTANTS
   RemovedKeepsParent,      \* getParent can return non-nil after Remove
   ParentMustBeLive,        \* AddChild/AppendChild refuse a receiver not in Menu.nodes
   RestoreRemovedToNodes,   \* AppendChild/MoveBefore put a removed child back in Menu.nodes
-  AboutToShowGroupRejectsRoot, \* AboutToShowGroup treats id 0 as missing from Menu.nodes
-  RejectCycleMoves         \* AppendChild/MoveBefore refuse a move under the item or a descendant
+  RejectCycleMoves,        \* AppendChild/MoveBefore refuse a move under the item or a descendant
+  ShowFollowsWithLayout    \* AboutToShow emits LayoutUpdated(id) after its reply
 
 Root == 0
 Ids == 1..MaxItems
@@ -63,10 +82,20 @@ VARIABLES
   hv,       \* the host's copy of the menu
   want,     \* the host's latest layout update; older ones are cancelled
   revLog,   \* revision of each layout change, starting with the initial one
-  menuShut  \* a label change sent LayoutUpdated, which closes an open GNOME menu
+  menuShut, \* a label change sent LayoutUpdated, which closes an open GNOME menu
+  dirty,    \* Menu.dirty
+  host,     \* which host this behavior checks
+  active,   \* the host's menu is open
+  layoutFlag, \* gnome-closed: a LayoutUpdated arrived while closed
+  propsFlag,  \* gnome-closed: an ItemsPropertiesUpdated arrived while closed
+  rootShown,  \* qt: the root is in m_idsRefreshedByAboutToShow
+  opens       \* times the host has opened its menu
 
 vars == <<nodes, kids, par, label, rev, lastId, ops, out, calls, served,
-          hv, want, revLog, menuShut>>
+          hv, want, revLog, menuShut, dirty, host, active, layoutFlag,
+          propsFlag, rootShown, opens>>
+
+hostVars == <<host, active, layoutFlag, propsFlag, rootShown, opens>>
 
 Range(s) == {s[i] : i \in DOMAIN s}
 
@@ -107,12 +136,6 @@ HasParent(n) ==
 \* A parent the AddChild and AppendChild receivers accept.
 LiveDest(p) == p = Root \/ (p \in Created /\ (~ParentMustBeLive \/ p \in nodes))
 
-\* ids AboutToShowGroup reports in invalid. Root is never in Menu.nodes.
-GroupInvalid(ids) ==
-  IF AboutToShowGroupRejectsRoot
-  THEN {id \in Range(ids) : id \notin nodes}
-  ELSE {id \in Range(ids) : id # Root /\ id \notin nodes}
-
 LayoutMsg(r, p) == [t |-> "layout", rev |-> r, parent |-> p]
 LabelMsg(n, v) == [t |-> "props", id |-> n, f |-> "l", v |-> v]
 CDMsg(n, v) == [t |-> "props", id |-> n, f |-> "c", v |-> v]
@@ -147,6 +170,13 @@ Init ==
   /\ want = 0
   /\ revLog = <<0>>
   /\ menuShut = FALSE
+  /\ dirty = {}
+  /\ host \in HostKinds
+  /\ active = (host = "gnome-open")
+  /\ layoutFlag = FALSE
+  /\ propsFlag = FALSE
+  /\ rootShown = FALSE
+  /\ opens = 0
 
 -----------------------------------------------------------------------------
 (* The app. Each action is one Menu or MenuItem method, menuitem.go.        *)
@@ -249,16 +279,25 @@ MoveBefore(c, sib) ==
      /\ \/ Move(c, par[sib], sib, MoveBeforeSignalsLayout)
         \/ RejectMove(c, par[sib])
 
-\* One app call. Each is its own definition so TLC names the step.
+\* The parent each new signal adds to Menu.dirty: updateLayout adds the
+\* node it names, and emitPropertiesUpdated adds the item's parent.
+DirtyFrom(msgs) ==
+  {msgs[i].parent : i \in {j \in DOMAIN msgs : msgs[j].t = "layout"}}
+  \cup {par'[msgs[i].id] : i \in {j \in DOMAIN msgs : msgs[j].t = "props"}}
+
+\* One app call. Each is its own definition so TLC names the step. It
+\* comes after the method's own action, so out', par', and nodes' are set.
 AppCall == /\ ops < MaxOps
            /\ ops' = ops + 1
-           /\ UNCHANGED <<calls, served, hv, want>>
+           /\ dirty' = (dirty \cup DirtyFrom(SubSeq(out', Len(out) + 1, Len(out'))))
+                       \ (nodes \ nodes')
+           /\ UNCHANGED <<calls, served, hv, want, hostVars>>
 
-AppAddsItem == AppCall /\ \E p \in {Root} \cup Created : AddChild(p)
-AppSetsLabel == AppCall /\ \E n \in Created : SetLabel(n)
-AppRemovesItem == AppCall /\ \E n \in Created : RemoveItem(n)
-AppAppendsChild == AppCall /\ \E c \in Created, d \in {Root} \cup Created : AppendChild(c, d)
-AppMovesBefore == AppCall /\ \E c, s \in Created : MoveBefore(c, s)
+AppAddsItem == (\E p \in {Root} \cup Created : AddChild(p)) /\ AppCall
+AppSetsLabel == (\E n \in Created : SetLabel(n)) /\ AppCall
+AppRemovesItem == (\E n \in Created : RemoveItem(n)) /\ AppCall
+AppAppendsChild == (\E c \in Created, d \in {Root} \cup Created : AppendChild(c, d)) /\ AppCall
+AppMovesBefore == (\E c, s \in Created : MoveBefore(c, s)) /\ AppCall
 
 -----------------------------------------------------------------------------
 (* The item's side of GetLayout and GetGroupProperties, dbusmenu.go and    *)
@@ -270,26 +309,38 @@ AppMovesBefore == AppCall /\ \E c, s \in Created : MoveBefore(c, s)
 \* with conn.Send before it unlocks, so building and writing are one step.
 \* With LateReply, godbus writes the reply as a later step.
 ReplyTo(c) ==
-  IF c.kind = "layout"
-  THEN [t |-> "layout-reply", gen |-> c.gen, view |-> View(kids, label)]
-  ELSE [t |-> "props-reply", gen |-> c.gen,
-        vals |-> [n \in c.ids \cap nodes |-> [l |-> label[n], c |-> CD(kids, n)]]]
+  CASE c.kind = "layout" ->
+         [t |-> "layout-reply", gen |-> c.gen, view |-> View(kids, label)]
+    [] c.kind = "props" ->
+         [t |-> "props-reply", gen |-> c.gen,
+          vals |-> [n \in c.ids \cap nodes |-> [l |-> label[n], c |-> CD(kids, n)]]]
+    [] c.kind = "show" ->
+         [t |-> "show-reply", val |-> Root \in dirty]
 
+\* AboutToShow is not a replying method, so godbus always writes its
+\* reply after the method returns.
 Serve(c) ==
   /\ calls' = calls \ {c}
-  /\ IF LateReply
+  /\ IF LateReply \/ c.kind = "show"
      THEN /\ served' = served \cup {ReplyTo(c)}
           /\ UNCHANGED out
      ELSE /\ out' = Append(out, ReplyTo(c))
           /\ UNCHANGED served
+  \* buildChildren removes each node GetLayout(0, -1) walks from Menu.dirty.
+  /\ dirty' = IF c.kind = "layout" THEN dirty \ Below(kids, Root) ELSE dirty
   /\ UNCHANGED <<nodes, kids, par, label, rev, lastId, ops, hv, want,
-                 revLog, menuShut>>
+                 revLog, menuShut, hostVars>>
 
+\* With ShowFollowsWithLayout, every AboutToShow reply is followed by
+\* LayoutUpdated for the root. Plasma swallows the first LayoutUpdated after
+\* a true reply or an empty menu, so that one is the one it drops.
 Reply(r) ==
   /\ served' = served \ {r}
-  /\ out' = Append(out, r)
+  /\ out' = IF r.t = "show-reply" /\ ShowFollowsWithLayout
+            THEN out \o <<r, LayoutMsg(rev, Root)>>
+            ELSE Append(out, r)
   /\ UNCHANGED <<nodes, kids, par, label, rev, lastId, ops, calls, hv, want,
-                 revLog, menuShut>>
+                 revLog, menuShut, dirty, hostVars>>
 
 -----------------------------------------------------------------------------
 (* The host: DBusClient._onSignal, _onPropertiesUpdated,                   *)
@@ -297,25 +348,41 @@ Reply(r) ==
 (* the GNOME extension's dbusMenu.js. A new layout update cancels the       *)
 (* previous one and the GetGroupProperties call it started.                 *)
 
+RequestLayout ==
+  /\ want' = want + 1
+  /\ calls' = calls \cup {[kind |-> "layout", gen |-> want + 1]}
+
+\* gnome-closed defers signals while its menu is closed and its root has
+\* children.
+Deferring == host = "gnome-closed" /\ ~active /\ Len(hv[Root].k) > 0
+
 Host ==
   LET m == Head(out) IN
   /\ out # <<>>
   /\ out' = Tail(out)
-  /\ CASE m.t = "layout" ->
-            /\ want' = want + 1
-            /\ calls' = calls \cup {[kind |-> "layout", gen |-> want + 1]}
-            /\ UNCHANGED hv
+  /\ CASE m.t = "layout" /\ Deferring ->
+            /\ layoutFlag' = TRUE
+            /\ UNCHANGED <<hv, want, calls, propsFlag, rootShown>>
+       [] m.t = "layout" /\ host = "qt" /\ m.parent = Root /\ rootShown ->
+            /\ rootShown' = FALSE
+            /\ UNCHANGED <<hv, want, calls, layoutFlag, propsFlag>>
+       [] m.t = "layout" ->
+            /\ RequestLayout
+            /\ UNCHANGED <<hv, layoutFlag, propsFlag, rootShown>>
+       [] m.t = "props" /\ Deferring ->
+            /\ propsFlag' = TRUE
+            /\ UNCHANGED <<hv, want, calls, layoutFlag, rootShown>>
        [] m.t = "props" ->
             /\ hv' = IF m.id \in DOMAIN hv
                      THEN [hv EXCEPT ![m.id][m.f] = m.v] ELSE hv
-            /\ UNCHANGED <<want, calls>>
+            /\ UNCHANGED <<want, calls, layoutFlag, propsFlag, rootShown>>
        [] m.t = "layout-reply" ->
             LET new == DOMAIN m.view \ DOMAIN hv IN
             /\ hv' = IF m.gen = want THEN m.view ELSE hv
-            /\ calls' = IF m.gen = want /\ new # {}
+            /\ calls' = IF m.gen = want /\ new # {} /\ host # "qt"
                         THEN calls \cup {[kind |-> "props", gen |-> want, ids |-> new]}
                         ELSE calls
-            /\ UNCHANGED want
+            /\ UNCHANGED <<want, layoutFlag, propsFlag, rootShown>>
        [] m.t = "props-reply" ->
             /\ hv' = IF m.gen = want
                      THEN [n \in DOMAIN hv |->
@@ -323,9 +390,53 @@ Host ==
                              THEN [hv[n] EXCEPT !.l = m.vals[n].l, !.c = m.vals[n].c]
                              ELSE hv[n]]
                      ELSE hv
-            /\ UNCHANGED <<want, calls>>
+            /\ UNCHANGED <<want, calls, layoutFlag, propsFlag, rootShown>>
+       [] m.t = "show-reply" /\ host = "qt" ->
+            IF m.val \/ Len(hv[Root].k) = 0
+            THEN /\ rootShown' = TRUE
+                 /\ RequestLayout
+                 /\ UNCHANGED <<hv, layoutFlag, propsFlag>>
+            ELSE UNCHANGED <<hv, want, calls, layoutFlag, propsFlag, rootShown>>
+       [] m.t = "show-reply" ->
+            IF m.val
+            THEN /\ RequestLayout
+                 /\ UNCHANGED <<hv, layoutFlag, propsFlag, rootShown>>
+            ELSE UNCHANGED <<hv, want, calls, layoutFlag, propsFlag, rootShown>>
   /\ UNCHANGED <<nodes, kids, par, label, rev, lastId, ops, served, revLog,
-                 menuShut>>
+                 menuShut, dirty, host, active, opens>>
+
+(* The user opens the menu. gnome-closed refetches what it deferred:       *)
+(* the layout if flagged, else every known item's properties. Both hosts   *)
+(* send AboutToShow(0).                                                    *)
+HostOpens ==
+  /\ host # "gnome-open"
+  /\ ~active
+  /\ opens < MaxOpens
+  /\ active' = TRUE
+  /\ opens' = opens + 1
+  /\ layoutFlag' = FALSE
+  /\ propsFlag' = FALSE
+  /\ LET show == [kind |-> "show"]
+         props == [kind |-> "props", gen |-> want, ids |-> DOMAIN hv \ {Root}]
+     IN IF host = "gnome-closed" /\ layoutFlag
+        THEN /\ want' = want + 1
+             /\ calls' = calls \cup {show, [kind |-> "layout", gen |-> want + 1]}
+        ELSE IF host = "gnome-closed" /\ propsFlag
+        THEN /\ calls' = calls \cup {show, props}
+             /\ UNCHANGED want
+        ELSE /\ calls' = calls \cup {show}
+             /\ UNCHANGED want
+  /\ UNCHANGED <<nodes, kids, par, label, rev, lastId, ops, out, served, hv,
+                 revLog, menuShut, dirty, host, rootShown>>
+
+\* The user closes the menu.
+HostCloses ==
+  /\ host # "gnome-open"
+  /\ active
+  /\ active' = FALSE
+  /\ UNCHANGED <<nodes, kids, par, label, rev, lastId, ops, out, calls, served,
+                 hv, want, revLog, menuShut, dirty, host, layoutFlag, propsFlag,
+                 rootShown, opens>>
 
 ItemServes == \E c \in calls : Serve(c)
 ReplyWritten == \E r \in served : Reply(r)
@@ -334,6 +445,7 @@ ReplyWritten == \E r \in served : Reply(r)
 Done ==
   /\ out = <<>> /\ calls = {} /\ served = {}
   /\ ops = MaxOps
+  /\ (host = "gnome-open" \/ opens = MaxOpens)
   /\ UNCHANGED vars
 
 Next ==
@@ -345,6 +457,8 @@ Next ==
   \/ ItemServes
   \/ ReplyWritten
   \/ Host
+  \/ HostOpens
+  \/ HostCloses
   \/ Done
 
 Spec == Init /\ [][Next]_vars
@@ -357,20 +471,31 @@ TypeOK ==
   /\ rev \in Nat
   /\ want \in Nat
   /\ menuShut \in BOOLEAN
+  /\ dirty \subseteq NodeIds
+  /\ host \in {"gnome-open", "gnome-closed", "qt"}
 
 \* Nothing is on its way between the item and the host.
 Settled == out = <<>> /\ calls = {} /\ served = {}
 
 Shown == View(kids, label)
 
-\* Once settled, the host shows the same items in the same order.
-LayoutConverges ==
-  Settled => [n \in DOMAIN hv |-> hv[n].k] = [n \in DOMAIN Shown |-> Shown[n].k]
+\* What the host shows matters while its menu is open.
+Watched == Settled /\ active
 
-\* Once settled, every item the host shows has the app's label and
-\* children-display.
+SameLayout ==
+  [n \in DOMAIN hv |-> hv[n].k] = [n \in DOMAIN Shown |-> Shown[n].k]
+
+\* Once settled with its menu open, a GNOME host shows the same items in
+\* the same order.
+LayoutConverges == (Watched /\ host # "qt") => SameLayout
+
+\* The same for Plasma's libdbusmenuqt.
+QtLayoutConverges == (Watched /\ host = "qt") => SameLayout
+
+\* Once settled with its menu open, every item the host shows has the
+\* app's label and children-display.
 PropsConverge ==
-  Settled => \A n \in DOMAIN hv \cap DOMAIN Shown :
+  Watched => \A n \in DOMAIN hv \cap DOMAIN Shown :
                hv[n].l = Shown[n].l /\ hv[n].c = Shown[n].c
 
 \* Every layout change carries a revision newer than every earlier one.
@@ -379,30 +504,5 @@ RevisionsIncrease ==
 
 \* A label change never sends LayoutUpdated.
 LabelChangeKeepsMenuOpen == ~menuShut
-
-\* Every id in Menu.nodes is reachable from the root through live children.
-NodesReachable == nodes \subseteq Below(kids, Root)
-
-\* Every id in a live children list is in Menu.nodes.
-NoDanglingChildIDs ==
-  \A n \in {Root} \cup nodes : Range(kids[n]) \subseteq nodes
-
-\* A removed item has getParent() == nil.
-RemovedHasNoParent == \A n \in Created \ nodes : ~HasParent(n)
-
-\* Walking parents from any live node reaches the root. A cycle created
-\* by an unguarded move never does.
-Acyclic ==
-  \A n \in nodes :
-    LET Chain[i \in 0..MaxItems] ==
-          IF i = 0 THEN n
-          ELSE IF Chain[i - 1] \in {Root} \cup (NodeIds \ nodes)
-               THEN Root
-               ELSE par[Chain[i - 1]]
-    IN Chain[MaxItems] = Root
-
-\* AboutToShowGroup([0]) checks the root like AboutToShow(0), and does
-\* not report 0 as invalid.
-AboutToShowGroupAcceptsRoot == Root \notin GroupInvalid(<<Root>>)
 
 =============================================================================
