@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Explores every sequence of menu and GetLayout calls up to the bound
+# against the real code and checks the cache and dirty-set properties in
+# SKILL.md.
+# usage: check-layout-cache [--only PROPERTY]
+set -euo pipefail
+export FV_MAX_DEPTH=${MAX_DEPTH:-6} FV_MAX_ITEMS=${MAX_ITEMS:-3}
+ROOT=$(git rev-parse --show-toplevel)
+exec "$ROOT/.cursor/fv/fv-harness" verify-layout-cache TestFVLayoutCache "$@"
