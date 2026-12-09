@@ -38,7 +38,9 @@ func (item *statusNotifierItem) Handler() Handler {
 }
 
 func (item *statusNotifierItem) ContextMenu(x, y int) *dbus.Error {
-	logger.Info("item method", "name", "ContextMenu", "x", x, "y", y)
+	if debugEnabled {
+		logger.Info("item method", "name", "ContextMenu", "x", x, "y", y)
+	}
 
 	handler := item.Handler()
 	if handler == nil {
@@ -52,7 +54,9 @@ func (item *statusNotifierItem) ContextMenu(x, y int) *dbus.Error {
 }
 
 func (item *statusNotifierItem) Activate(x, y int) *dbus.Error {
-	logger.Info("item method", "name", "Activate", "x", x, "y", y)
+	if debugEnabled {
+		logger.Info("item method", "name", "Activate", "x", x, "y", y)
+	}
 
 	handler := item.Handler()
 	if handler == nil {
@@ -66,7 +70,9 @@ func (item *statusNotifierItem) Activate(x, y int) *dbus.Error {
 }
 
 func (item *statusNotifierItem) SecondaryActivate(x, y int) *dbus.Error {
-	logger.Info("item method", "name", "SecondaryActivate", "x", x, "y", y)
+	if debugEnabled {
+		logger.Info("item method", "name", "SecondaryActivate", "x", x, "y", y)
+	}
 
 	handler := item.Handler()
 	if handler == nil {
@@ -80,7 +86,9 @@ func (item *statusNotifierItem) SecondaryActivate(x, y int) *dbus.Error {
 }
 
 func (item *statusNotifierItem) Scroll(delta int, orientation Orientation) *dbus.Error {
-	logger.Info("item method", "name", "Scroll", "delta", delta, "orientation", orientation)
+	if debugEnabled {
+		logger.Info("item method", "name", "Scroll", "delta", delta, "orientation", orientation)
+	}
 
 	handler := item.Handler()
 	if handler == nil {

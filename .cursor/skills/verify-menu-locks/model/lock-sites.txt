@@ -1,7 +1,7 @@
 dbusmenu.go reply
-  call send
+  if call.Flags&flagReplyOwed != 0 > call send
 dbusmenu.go reply2
-  call send
+  if call.Flags&flagReplyOwed != 0 > call send
 dbusmenu.go dbusmenu.send
   send
 dbusmenu.go dbusmenu.buildLayout
@@ -14,13 +14,16 @@ dbusmenu.go dbusmenu.buildChildren
 dbusmenu.go dbusmenu.GetLayout
   menu.m.Lock
   defer menu.m.Unlock
+  } else if recursionDepth < 0 && menu.layoutCacheValid && len(menu.dirty) == 0 > call reply2
   call buildLayout
   call reply2
 dbusmenu.go dbusmenu.GetGroupProperties
   menu.m.RLock
   defer menu.m.RUnlock
-  for item := range items > item.m.RLock
-  for item := range items > item.m.RUnlock
+  if len(ids) == 0 > for _, item := range menu.nodes > item.m.RLock
+  if len(ids) == 0 > for _, item := range menu.nodes > item.m.RUnlock
+  for _, id := range ids > item.m.RLock
+  for _, id := range ids > item.m.RUnlock
   call reply
 dbusmenu.go dbusmenu.GetProperty
   menu.m.RLock
@@ -51,11 +54,14 @@ item.go New
 item.go Item.export
   call createMenu
   call SetProps
-item.go Item.emit
-  for _, inter := range itemInters > emit
+item.go Item.emitSignal
+  emit
+  emit
 item.go Item.SetProps
   for _, p := range props > prop-callback
-  for s := range w.dirty > call emit
+  if w.itemMask != 0 > call commit
+  if w.menuMask != 0 && item.menu != nil > call commit
+  for mask := w.dirtySignals; mask != 0; > call emitSignal
 menu.go Item.createMenu
   call export
 menu.go Menu.updateLayout
@@ -65,32 +71,34 @@ menu.go ItemMenuHandler
 menu.go Menu.lock
   menu.m.Lock
   menu.m.Unlock
+menuitem.go Menu.emitUpdatedRows
+  emit
 menuitem.go Menu.AddChild
   defer-lock menu
   defer-lock child
-  call applyProps
   call updateLayout
   call emitPropertiesUpdated
 menuitem.go MenuItem.AddChild
   defer-lock menu
   defer-lock item
   defer-lock child
-  call applyProps
   call updateLayout
-  call emitPropertiesUpdated
-  if len(parentDirty) > 0 > call emitPropertiesUpdated
+  if hasChildDirty && parentDirty > call emitUpdatedRows
+  } else if hasChildDirty > call emitPropertiesUpdated
+  } else if parentDirty > call emitChildrenDisplayUpdated
 menuitem.go MenuItem.Remove
   defer-lock menu
   if parent != item.menu > defer-lock parent
   call updateLayout
-  if len(parentDirty) > 0 > if p, ok := parent.(*MenuItem); ok > call emitPropertiesUpdated
+  if parentDirty > if p, ok := parent.(*MenuItem); ok > call emitChildrenDisplayUpdated
 menuitem.go appendChild
   defer-lock menu
   if dst != menu > defer-lock dst
   if parent != dst && parent != menu > defer-lock parent
   call updateLayout
-  if len(parentDirty) > 0 > if p, ok := parent.(*MenuItem); ok > call emitPropertiesUpdated
-  if len(dstDirty) > 0 > if d, ok := dst.(*MenuItem); ok > call emitPropertiesUpdated
+  call emitChildrenDisplayBatch
+menuitem.go emitChildrenDisplayBatch
+  call emitUpdatedRows
 menuitem.go Menu.AppendChild
   call appendChild
 menuitem.go MenuItem.AppendChild
@@ -100,12 +108,11 @@ menuitem.go MenuItem.MoveBefore
   if dst != item.menu > defer-lock dst
   if src != dst && src != item.menu > defer-lock src
   call updateLayout
-  if len(srcDirty) > 0 > if s, ok := src.(*MenuItem); ok > call emitPropertiesUpdated
-  if len(dstDirty) > 0 > if d, ok := dst.(*MenuItem); ok > call emitPropertiesUpdated
-menuitem.go MenuItem.applyProps
-  for _, p := range props > prop-callback
+  call emitChildrenDisplayBatch
 menuitem.go MenuItem.emitPropertiesUpdated
-  emit
+  call emitUpdatedRows
+menuitem.go MenuItem.emitChildrenDisplayUpdated
+  call emitUpdatedRows
 menuitem.go MenuItem.RequestActivation
   emit
 menuitem.go MenuItem.Type
@@ -141,8 +148,12 @@ menuitem.go MenuItem.VendorProp
 menuitem.go MenuItem.SetProps
   defer-lock menu
   defer-lock item
-  call applyProps
   call emitPropertiesUpdated
 menuitem.go MenuItem.lock
   item.m.Lock
   item.m.Unlock
+props.go itemPropsStore.commit
+  emit
+  emit
+props.go menuPropsStore.commit
+  emit

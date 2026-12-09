@@ -558,10 +558,10 @@ func snapMenu(menu *Menu) menuSnap {
 	return s
 }
 
-func layoutChildIDs(children []any) []int {
+func layoutChildIDs(children []dbus.Variant) []int {
 	ids := make([]int, 0, len(children))
 	for _, c := range children {
-		child, ok := c.(menuLayout)
+		child, ok := c.Value().(menuLayout)
 		if !ok {
 			return nil
 		}

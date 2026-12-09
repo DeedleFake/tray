@@ -6,15 +6,81 @@ import (
 	"fmt"
 	"image"
 	"image/png"
-	"iter"
-	"maps"
+	"math/bits"
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 
-	"deedles.dev/tray/internal/set"
 	"github.com/godbus/dbus/v5"
 )
+
+type menuUpdatedProps struct {
+	ID    int
+	Props map[string]dbus.Variant
+}
+
+type menuRemovedProps struct {
+	ID    int
+	Props []string
+}
+
+var (
+	noRemovedProps         = []menuRemovedProps(nil)
+	childrenDisplaySubmenu = map[string]dbus.Variant{
+		"children-display": dbus.MakeVariantWithSignature("submenu", sigString),
+	}
+	childrenDisplayEmpty = map[string]dbus.Variant{
+		"children-display": dbus.MakeVariantWithSignature("", sigString),
+	}
+)
+
+const (
+	menuItemBitType uint16 = 1 << iota
+	menuItemBitLabel
+	menuItemBitEnabled
+	menuItemBitVisible
+	menuItemBitIconName
+	menuItemBitIconData
+	menuItemBitShortcut
+	menuItemBitToggleType
+	menuItemBitToggleState
+)
+
+type pngEncoderBufferPool struct {
+	pool sync.Pool
+}
+
+func (p *pngEncoderBufferPool) Get() *png.EncoderBuffer {
+	buf, _ := p.pool.Get().(*png.EncoderBuffer)
+	return buf
+}
+
+func (p *pngEncoderBufferPool) Put(b *png.EncoderBuffer) {
+	p.pool.Put(b)
+}
+
+var menuIconPNGEncoder = png.Encoder{
+	CompressionLevel: png.BestSpeed,
+	BufferPool:       &pngEncoderBufferPool{},
+}
+
+func makeMenuPropVariant(name string, val any) dbus.Variant {
+	switch name {
+	case "label", "type", "icon-name", "toggle-type", "children-display":
+		return dbus.MakeVariantWithSignature(val, sigString)
+	case "enabled", "visible":
+		return dbus.MakeVariantWithSignature(val, sigBool)
+	case "toggle-state":
+		return dbus.MakeVariantWithSignature(val, sigInt32)
+	case "icon-data":
+		return dbus.MakeVariantWithSignature(val, sigBytes)
+	case "shortcut":
+		return dbus.MakeVariantWithSignature(val, sigShortcut)
+	default:
+		return dbus.MakeVariant(val)
+	}
+}
 
 // MenuItem is a single item in the menu of the tray item. The item
 // can be a regular single item or can be a sub-menu containing more
@@ -29,17 +95,34 @@ type MenuItem struct {
 
 	m        sync.RWMutex
 	props    map[string]any
+	variants atomic.Pointer[map[string]dbus.Variant]
 	children []int
 	handler  MenuEventHandler
+
+	typ             MenuType
+	label           string
+	enabled         bool
+	visible         bool
+	iconName        string
+	iconData        []byte
+	shortcut        [][]string
+	toggleType      MenuToggleType
+	toggleState     MenuToggleState
+	childrenDisplay string
+	hasVendorProps  bool
 }
 
-func (menu *Menu) newItem(parent int) *MenuItem {
+func (menu *Menu) newItem(parent int, propCap int) *MenuItem {
 	menu.id++
 	item := MenuItem{
-		menu:   menu,
-		id:     menu.id,
-		parent: parent,
-		props:  make(map[string]any),
+		menu:        menu,
+		id:          menu.id,
+		parent:      parent,
+		props:       make(map[string]any, max(propCap, 2)),
+		typ:         Standard,
+		enabled:     true,
+		visible:     true,
+		toggleState: -1,
 	}
 
 	menu.nodes[item.id] = &item
@@ -47,21 +130,52 @@ func (menu *Menu) newItem(parent int) *MenuItem {
 	return &item
 }
 
+func (item *MenuItem) snapshotVariants() map[string]dbus.Variant {
+	if cached := item.variants.Load(); cached != nil {
+		return *cached
+	}
+	if len(item.props) == 0 {
+		return emptyVariantMap
+	}
+	m := make(map[string]dbus.Variant, len(item.props))
+	for k, v := range item.props {
+		m[k] = makeMenuPropVariant(k, v)
+	}
+	item.variants.Store(&m)
+	return m
+}
+
+func (item *MenuItem) childrenDisplayProps() map[string]dbus.Variant {
+	if item.childrenDisplay != "" {
+		return childrenDisplaySubmenu
+	}
+	return childrenDisplayEmpty
+}
+
+func (menu *Menu) emitUpdatedRows(rows []menuUpdatedProps) error {
+	return menu.item.conn.Emit(
+		menuPath,
+		"com.canonical.dbusmenu.ItemsPropertiesUpdated",
+		rows,
+		noRemovedProps,
+	)
+}
+
 // AddChild creates a new MenuItem with the given properties and
 // appends it as the last child of the root of the menu hierarchy.
 func (menu *Menu) AddChild(props ...MenuItemProp) (*MenuItem, error) {
 	defer menu.lock()()
 
-	child := menu.newItem(0)
+	child := menu.newItem(0, len(props))
 	defer child.lock()()
 
-	dirty, errs := child.applyProps(props)
-	errs = append(errs, menu.updateLayout(menu))
-	errs = append(errs, child.emitPropertiesUpdated(dirty))
+	dirtyMask, dirtyVendor, err := child.applyProps(props)
+	err = joinErr(err, menu.updateLayout(menu))
+	err = joinErr(err, child.emitPropertiesUpdated(dirtyMask, dirtyVendor))
 
 	menu.setChildren(append(menu.children, child.id))
 
-	return child, errors.Join(errs...)
+	return child, err
 }
 
 // AddChild creates a new MenuItem with the given properties and
@@ -75,20 +189,30 @@ func (item *MenuItem) AddChild(props ...MenuItemProp) (*MenuItem, error) {
 		return nil, nil
 	}
 
-	child := item.menu.newItem(item.id)
+	child := item.menu.newItem(item.id, len(props))
 	defer child.lock()()
 
-	dirty, errs := child.applyProps(props)
+	dirtyMask, dirtyVendor, err := child.applyProps(props)
 
 	parentDirty := item.setChildren(append(item.children, child.id))
 
-	errs = append(errs, item.menu.updateLayout(item))
-	errs = append(errs, child.emitPropertiesUpdated(dirty))
-	if len(parentDirty) > 0 {
-		errs = append(errs, item.emitPropertiesUpdated(slices.Values(parentDirty)))
+	err = joinErr(err, item.menu.updateLayout(item))
+	hasChildDirty := dirtyMask != 0 || len(dirtyVendor) > 0
+	if hasChildDirty && parentDirty {
+		item.menu.dirty.Add(child.parent)
+		item.menu.dirty.Add(item.parent)
+		rows := [2]menuUpdatedProps{
+			{ID: child.id, Props: child.buildUpdatedMap(dirtyMask, dirtyVendor)},
+			{ID: item.id, Props: item.childrenDisplayProps()},
+		}
+		err = joinErr(err, item.menu.emitUpdatedRows(rows[:]))
+	} else if hasChildDirty {
+		err = joinErr(err, child.emitPropertiesUpdated(dirtyMask, dirtyVendor))
+	} else if parentDirty {
+		err = joinErr(err, item.emitChildrenDisplayUpdated())
 	}
 
-	return child, errors.Join(errs...)
+	return child, err
 }
 
 // Remove removes item from the menu hierarchy completely. If its
@@ -110,14 +234,13 @@ func (item *MenuItem) Remove() error {
 	item.parent = 0
 	item.removeSubtree()
 
-	var errs []error
-	errs = append(errs, item.menu.updateLayout(parent))
-	if len(parentDirty) > 0 {
+	err := item.menu.updateLayout(parent)
+	if parentDirty {
 		if p, ok := parent.(*MenuItem); ok {
-			errs = append(errs, p.emitPropertiesUpdated(slices.Values(parentDirty)))
+			err = joinErr(err, p.emitChildrenDisplayUpdated())
 		}
 	}
-	return errors.Join(errs...)
+	return err
 }
 
 // removeSubtree detaches item and every descendant from Menu.nodes.
@@ -129,9 +252,10 @@ func (item *MenuItem) removeSubtree() {
 			child.removeSubtree()
 		}
 	}
-	item.setChildren(nil)
+	item.children = nil
 	item.parent = 0
 	delete(item.menu.nodes, item.id)
+	item.menu.dirty.Remove(item.id)
 }
 
 func appendChild(menu *Menu, dst menuNode, child *MenuItem) error {
@@ -163,20 +287,39 @@ func appendChild(menu *Menu, dst menuNode, child *MenuItem) error {
 	dstDirty := dst.setChildren(append(dst.getChildren(), child.id))
 	child.parent = dst.getID()
 
-	updates := slices.Compact([]menuNode{dst, parent})
-	var errs []error
-	errs = append(errs, menu.updateLayout(updates...))
-	if len(parentDirty) > 0 {
-		if p, ok := parent.(*MenuItem); ok {
-			errs = append(errs, p.emitPropertiesUpdated(slices.Values(parentDirty)))
+	var ups [2]menuNode
+	ups[0] = dst
+	updates := ups[:1]
+	if parent != dst {
+		ups[1] = parent
+		updates = ups[:2]
+	}
+	err := menu.updateLayout(updates...)
+	err = joinErr(err, emitChildrenDisplayBatch(menu, parent, parentDirty, dst, dstDirty))
+	return err
+}
+
+func emitChildrenDisplayBatch(menu *Menu, first menuNode, firstDirty bool, second menuNode, secondDirty bool) error {
+	var rows [2]menuUpdatedProps
+	n := 0
+	if firstDirty {
+		if p, ok := first.(*MenuItem); ok {
+			menu.dirty.Add(p.parent)
+			rows[n] = menuUpdatedProps{ID: p.id, Props: p.childrenDisplayProps()}
+			n++
 		}
 	}
-	if len(dstDirty) > 0 {
-		if d, ok := dst.(*MenuItem); ok {
-			errs = append(errs, d.emitPropertiesUpdated(slices.Values(dstDirty)))
+	if secondDirty {
+		if d, ok := second.(*MenuItem); ok {
+			menu.dirty.Add(d.parent)
+			rows[n] = menuUpdatedProps{ID: d.id, Props: d.childrenDisplayProps()}
+			n++
 		}
 	}
-	return errors.Join(errs...)
+	if n == 0 {
+		return nil
+	}
+	return menu.emitUpdatedRows(rows[:n])
 }
 
 // AppendChild makes child the last child of the root of the menu
@@ -230,60 +373,99 @@ func (item *MenuItem) MoveBefore(sibling *MenuItem) error {
 	dstDirty := dst.setChildren(slices.Insert(dstChildren, i, item.id))
 	item.parent = dst.getID()
 
-	updates := slices.Compact([]menuNode{dst, src})
-	var errs []error
-	errs = append(errs, item.menu.updateLayout(updates...))
-	if len(srcDirty) > 0 {
-		if s, ok := src.(*MenuItem); ok {
-			errs = append(errs, s.emitPropertiesUpdated(slices.Values(srcDirty)))
-		}
+	var ups [2]menuNode
+	ups[0] = dst
+	updates := ups[:1]
+	if src != dst {
+		ups[1] = src
+		updates = ups[:2]
 	}
-	if len(dstDirty) > 0 {
-		if d, ok := dst.(*MenuItem); ok {
-			errs = append(errs, d.emitPropertiesUpdated(slices.Values(dstDirty)))
-		}
-	}
-	return errors.Join(errs...)
+	err := item.menu.updateLayout(updates...)
+	err = joinErr(err, emitChildrenDisplayBatch(item.menu, src, srcDirty, dst, dstDirty))
+	return err
 }
 
-func (item *MenuItem) applyProps(props []MenuItemProp) (iter.Seq[string], []error) {
-	w := menuItemProps{MenuItem: item, dirty: make(set.Set[string])}
+func (item *MenuItem) applyProps(props []MenuItemProp) (uint16, []string, error) {
+	w := &item.menu.propBuf
+	w.MenuItem = item
+	w.dirtyMask = 0
+	w.dirtyVendor = nil
+	w.errs = nil
 	for _, p := range props {
-		p(&w)
+		p(w)
 	}
-	return maps.Keys(w.dirty), w.errs
+	dirtyMask := w.dirtyMask
+	dirtyVendor := w.dirtyVendor
+	err := w.errs
+	*w = menuItemProps{}
+	if dirtyMask != 0 || len(dirtyVendor) > 0 {
+		item.variants.Store(nil)
+		item.menu.layoutCacheValid = false
+	}
+	return dirtyMask, dirtyVendor, err
 }
 
-func (item *MenuItem) emitPropertiesUpdated(props iter.Seq[string]) error {
-	type updatedProps struct {
-		ID    int
-		Props map[string]dbus.Variant
+func (item *MenuItem) buildUpdatedMap(dirtyMask uint16, dirtyVendor []string) map[string]dbus.Variant {
+	n := bits.OnesCount16(dirtyMask) + len(dirtyVendor)
+	if n == len(item.props) {
+		return item.snapshotVariants()
 	}
+	updated := make(map[string]dbus.Variant, n)
+	if dirtyMask != 0 {
+		if dirtyMask&menuItemBitType != 0 {
+			updated["type"] = dbus.MakeVariantWithSignature(item.typ, sigString)
+		}
+		if dirtyMask&menuItemBitLabel != 0 {
+			updated["label"] = dbus.MakeVariantWithSignature(item.label, sigString)
+		}
+		if dirtyMask&menuItemBitEnabled != 0 {
+			updated["enabled"] = dbus.MakeVariantWithSignature(item.enabled, sigBool)
+		}
+		if dirtyMask&menuItemBitVisible != 0 {
+			updated["visible"] = dbus.MakeVariantWithSignature(item.visible, sigBool)
+		}
+		if dirtyMask&menuItemBitIconName != 0 {
+			updated["icon-name"] = dbus.MakeVariantWithSignature(item.iconName, sigString)
+		}
+		if dirtyMask&menuItemBitIconData != 0 {
+			updated["icon-data"] = dbus.MakeVariantWithSignature(item.iconData, sigBytes)
+		}
+		if dirtyMask&menuItemBitShortcut != 0 {
+			updated["shortcut"] = dbus.MakeVariantWithSignature(item.shortcut, sigShortcut)
+		}
+		if dirtyMask&menuItemBitToggleType != 0 {
+			updated["toggle-type"] = dbus.MakeVariantWithSignature(item.toggleType, sigString)
+		}
+		if dirtyMask&menuItemBitToggleState != 0 {
+			updated["toggle-state"] = dbus.MakeVariantWithSignature(item.toggleState, sigInt32)
+		}
+	}
+	for _, name := range dirtyVendor {
+		updated[name] = dbus.MakeVariant(item.props[name])
+	}
+	return updated
+}
 
-	type removedProps struct {
-		ID    int
-		Props []string
-	}
-
-	updated := make(map[string]dbus.Variant)
-	for change := range props {
-		updated[change] = dbus.MakeVariant(item.props[change])
-	}
-	if len(updated) == 0 {
+func (item *MenuItem) emitPropertiesUpdated(dirtyMask uint16, dirtyVendor []string) error {
+	if dirtyMask == 0 && len(dirtyVendor) == 0 {
 		return nil
 	}
 
 	item.menu.dirty.Add(item.parent)
+	rows := [1]menuUpdatedProps{{
+		ID:    item.id,
+		Props: item.buildUpdatedMap(dirtyMask, dirtyVendor),
+	}}
+	return item.menu.emitUpdatedRows(rows[:])
+}
 
-	return item.menu.item.conn.Emit(
-		menuPath,
-		"com.canonical.dbusmenu.ItemsPropertiesUpdated",
-		[]updatedProps{{
-			ID:    item.id,
-			Props: updated,
-		}},
-		[]removedProps(nil),
-	)
+func (item *MenuItem) emitChildrenDisplayUpdated() error {
+	item.menu.dirty.Add(item.parent)
+	rows := [1]menuUpdatedProps{{
+		ID:    item.id,
+		Props: item.childrenDisplayProps(),
+	}}
+	return item.menu.emitUpdatedRows(rows[:])
 }
 
 // RequestActivation sends a request to the environment that item be
@@ -303,7 +485,7 @@ func (item *MenuItem) Type() MenuType {
 	item.m.RLock()
 	defer item.m.RUnlock()
 
-	return mapLookup(item.props, "type", MenuType("standard"))
+	return item.typ
 }
 
 // Label returns the current value of the item's "label" property.
@@ -313,7 +495,7 @@ func (item *MenuItem) Label() string {
 	item.m.RLock()
 	defer item.m.RUnlock()
 
-	return mapLookup(item.props, "label", "")
+	return item.label
 }
 
 // Enabled returns the current value of the item's "enabled" property.
@@ -321,7 +503,7 @@ func (item *MenuItem) Enabled() bool {
 	item.m.RLock()
 	defer item.m.RUnlock()
 
-	return mapLookup(item.props, "enabled", true)
+	return item.enabled
 }
 
 // Visible returns the current value of the item's "visible" property.
@@ -329,7 +511,7 @@ func (item *MenuItem) Visible() bool {
 	item.m.RLock()
 	defer item.m.RUnlock()
 
-	return mapLookup(item.props, "visible", true)
+	return item.visible
 }
 
 // IconName returns the current value of the item's "icon-name"
@@ -340,7 +522,7 @@ func (item *MenuItem) IconName() string {
 	item.m.RLock()
 	defer item.m.RUnlock()
 
-	return mapLookup(item.props, "icon-name", "")
+	return item.iconName
 }
 
 // IconData returns the current value of the item's "icon-data"
@@ -351,11 +533,10 @@ func (item *MenuItem) IconData() (image.Image, error) {
 	item.m.RLock()
 	defer item.m.RUnlock()
 
-	data, ok := item.props["icon-data"].([]byte)
-	if !ok {
+	if item.iconData == nil {
 		return nil, nil
 	}
-	return png.Decode(bytes.NewReader(data))
+	return png.Decode(bytes.NewReader(item.iconData))
 }
 
 // Shortcut returns the current value of the item's "shortcut"
@@ -369,7 +550,7 @@ func (item *MenuItem) Shortcut() [][]string {
 	item.m.RLock()
 	defer item.m.RUnlock()
 
-	return mapLookup(item.props, "shortcut", [][]string(nil))
+	return item.shortcut
 }
 
 // ToggleType returns the current value of the item's "toggle-type"
@@ -378,7 +559,7 @@ func (item *MenuItem) ToggleType() MenuToggleType {
 	item.m.RLock()
 	defer item.m.RUnlock()
 
-	return mapLookup(item.props, "toggle-type", MenuToggleType(""))
+	return item.toggleType
 }
 
 // ToggleState returns the current value of the item's "toggle-state"
@@ -387,7 +568,7 @@ func (item *MenuItem) ToggleState() MenuToggleState {
 	item.m.RLock()
 	defer item.m.RUnlock()
 
-	return mapLookup(item.props, "toggle-state", MenuToggleState(-1))
+	return item.toggleState
 }
 
 // VendorProp returns the current value of the vendor-specific custom
@@ -397,6 +578,9 @@ func (item *MenuItem) VendorProp(vendor, prop string) (any, bool) {
 	item.m.RLock()
 	defer item.m.RUnlock()
 
+	if !item.hasVendorProps {
+		return nil, false
+	}
 	v, ok := item.props[vendorPropName(vendor, prop)]
 	return v, ok
 }
@@ -411,10 +595,10 @@ func (item *MenuItem) SetProps(props ...MenuItemProp) error {
 		return fmt.Errorf("menu item %d has no parent", item.id)
 	}
 
-	dirty, errs := item.applyProps(props)
-	errs = append(errs, item.emitPropertiesUpdated(dirty))
+	dirtyMask, dirtyVendor, err := item.applyProps(props)
+	err = joinErr(err, item.emitPropertiesUpdated(dirtyMask, dirtyVendor))
 
-	return errors.Join(errs...)
+	return err
 }
 
 // MenuType is the possible values of the type of a menu item.
@@ -452,31 +636,96 @@ type MenuItemProp func(*menuItemProps)
 
 type menuItemProps struct {
 	*MenuItem
-	dirty set.Set[string]
-	errs  []error
+	dirtyMask   uint16
+	dirtyVendor []string
+	errs        error
 }
 
-func (item *menuItemProps) mark(change string) {
-	item.dirty.Add(change)
-}
-
-func (item *menuItemProps) setProp(name string, value, current any) {
-	if reflect.DeepEqual(current, value) {
-		return
+func (item *menuItemProps) markVendor(name string) {
+	if !slices.Contains(item.dirtyVendor, name) {
+		item.dirtyVendor = append(item.dirtyVendor, name)
 	}
-	item.props[name] = value
-	item.mark(name)
 }
 
 func (item *menuItemProps) catch(err error) {
-	item.errs = append(item.errs, err)
+	item.errs = joinErr(item.errs, err)
+}
+
+var (
+	menuItemTypeStandard  MenuItemProp = func(item *menuItemProps) { item.setType(Standard) }
+	menuItemTypeSeparator MenuItemProp = func(item *menuItemProps) { item.setType(Separator) }
+
+	menuItemEnabledTrue  MenuItemProp = func(item *menuItemProps) { item.setEnabled(true) }
+	menuItemEnabledFalse MenuItemProp = func(item *menuItemProps) { item.setEnabled(false) }
+
+	menuItemVisibleTrue  MenuItemProp = func(item *menuItemProps) { item.setVisible(true) }
+	menuItemVisibleFalse MenuItemProp = func(item *menuItemProps) { item.setVisible(false) }
+
+	menuItemToggleNone      MenuItemProp = func(item *menuItemProps) { item.setToggleType(NonToggleable) }
+	menuItemToggleCheckmark MenuItemProp = func(item *menuItemProps) { item.setToggleType(Checkmark) }
+	menuItemToggleRadio     MenuItemProp = func(item *menuItemProps) { item.setToggleType(Radio) }
+
+	menuItemStateOff MenuItemProp = func(item *menuItemProps) { item.setToggleState(Off) }
+	menuItemStateOn  MenuItemProp = func(item *menuItemProps) { item.setToggleState(On) }
+)
+
+func (item *menuItemProps) setType(t MenuType) {
+	if item.typ == t {
+		return
+	}
+	item.typ = t
+	item.props["type"] = t
+	item.dirtyMask |= menuItemBitType
+}
+
+func (item *menuItemProps) setEnabled(enabled bool) {
+	if item.enabled == enabled {
+		return
+	}
+	item.enabled = enabled
+	item.props["enabled"] = enabled
+	item.dirtyMask |= menuItemBitEnabled
+}
+
+func (item *menuItemProps) setVisible(visible bool) {
+	if item.visible == visible {
+		return
+	}
+	item.visible = visible
+	item.props["visible"] = visible
+	item.dirtyMask |= menuItemBitVisible
+}
+
+func (item *menuItemProps) setToggleType(t MenuToggleType) {
+	if item.toggleType == t {
+		return
+	}
+	item.toggleType = t
+	item.props["toggle-type"] = t
+	item.dirtyMask |= menuItemBitToggleType
+}
+
+func (item *menuItemProps) setToggleState(state MenuToggleState) {
+	if item.toggleState == state {
+		return
+	}
+	item.toggleState = state
+	item.props["toggle-state"] = state
+	item.dirtyMask |= menuItemBitToggleState
 }
 
 // MenuItemType sets a MenuItem's "type" property. See
 // [MenuItem.Type].
 func MenuItemType(t MenuType) MenuItemProp {
-	return func(item *menuItemProps) {
-		item.setProp("type", t, mapLookup(item.props, "type", Standard))
+	switch t {
+	case Standard:
+		return menuItemTypeStandard
+	case Separator:
+		return menuItemTypeSeparator
+	default:
+		return func(item *menuItemProps) {
+			item.setType(t)
+		}
 	}
 }
 
@@ -484,31 +733,43 @@ func MenuItemType(t MenuType) MenuItemProp {
 // [MenuItem.Label].
 func MenuItemLabel(label string) MenuItemProp {
 	return func(item *menuItemProps) {
-		item.setProp("label", label, mapLookup(item.props, "label", ""))
+		if item.label == label {
+			return
+		}
+		item.label = label
+		item.props["label"] = label
+		item.dirtyMask |= menuItemBitLabel
 	}
 }
 
 // MenuItemEnabled sets a MenuItem's "enabled" property. See
 // [MenuItem.Enabled].
 func MenuItemEnabled(enabled bool) MenuItemProp {
-	return func(item *menuItemProps) {
-		item.setProp("enabled", enabled, mapLookup(item.props, "enabled", true))
+	if enabled {
+		return menuItemEnabledTrue
 	}
+	return menuItemEnabledFalse
 }
 
 // MenuItemVisible sets a MenuItem's "visible" property. See
 // [MenuItem.Visible].
 func MenuItemVisible(visible bool) MenuItemProp {
-	return func(item *menuItemProps) {
-		item.setProp("visible", visible, mapLookup(item.props, "visible", true))
+	if visible {
+		return menuItemVisibleTrue
 	}
+	return menuItemVisibleFalse
 }
 
 // MenuItemIconName sets a MenuItem's "icon-name" property. See
 // [MenuItem.IconName].
 func MenuItemIconName(name string) MenuItemProp {
 	return func(item *menuItemProps) {
-		item.setProp("icon-name", name, mapLookup(item.props, "icon-name", ""))
+		if item.iconName == name {
+			return
+		}
+		item.iconName = name
+		item.props["icon-name"] = name
+		item.dirtyMask |= menuItemBitIconName
 	}
 }
 
@@ -517,14 +778,23 @@ func MenuItemIconName(name string) MenuItemProp {
 func MenuItemIconData(img image.Image) MenuItemProp {
 	return func(item *menuItemProps) {
 		var buf bytes.Buffer
-		err := png.Encode(&buf, img)
+		b := img.Bounds()
+		if n := b.Dx()*b.Dy()/2 + 64; n > 64 {
+			buf.Grow(n)
+		}
+		err := menuIconPNGEncoder.Encode(&buf, img)
 		if err != nil {
 			item.catch(err)
 			return
 		}
 
 		next := buf.Bytes()
-		item.setProp("icon-data", next, mapLookup(item.props, "icon-data", []byte(nil)))
+		if bytes.Equal(item.iconData, next) {
+			return
+		}
+		item.iconData = next
+		item.props["icon-data"] = next
+		item.dirtyMask |= menuItemBitIconData
 	}
 }
 
@@ -532,23 +802,44 @@ func MenuItemIconData(img image.Image) MenuItemProp {
 // [MenuItem.Shortcut].
 func MenuItemShortcut(shortcut [][]string) MenuItemProp {
 	return func(item *menuItemProps) {
-		item.setProp("shortcut", shortcut, mapLookup(item.props, "shortcut", [][]string(nil)))
+		if slices.EqualFunc(item.shortcut, shortcut, slices.Equal) && (item.shortcut == nil) == (shortcut == nil) {
+			return
+		}
+		item.shortcut = shortcut
+		item.props["shortcut"] = shortcut
+		item.dirtyMask |= menuItemBitShortcut
 	}
 }
 
 // MenuItemToggleType sets a MenuItem's "toggle-type" property. See
 // [MenuItem.ToggleType].
 func MenuItemToggleType(t MenuToggleType) MenuItemProp {
-	return func(item *menuItemProps) {
-		item.setProp("toggle-type", t, mapLookup(item.props, "toggle-type", MenuToggleType("")))
+	switch t {
+	case NonToggleable:
+		return menuItemToggleNone
+	case Checkmark:
+		return menuItemToggleCheckmark
+	case Radio:
+		return menuItemToggleRadio
+	default:
+		return func(item *menuItemProps) {
+			item.setToggleType(t)
+		}
 	}
 }
 
 // MenuItemToggleState sets a MenuItem's "toggle-state" property. See
 // [MenuItem.ToggleState].
 func MenuItemToggleState(state MenuToggleState) MenuItemProp {
-	return func(item *menuItemProps) {
-		item.setProp("toggle-state", state, mapLookup(item.props, "toggle-state", MenuToggleState(-1)))
+	switch state {
+	case Off:
+		return menuItemStateOff
+	case On:
+		return menuItemStateOn
+	default:
+		return func(item *menuItemProps) {
+			item.setToggleState(state)
+		}
 	}
 }
 
@@ -558,11 +849,13 @@ func MenuItemVendorProp(vendor, prop string, value any) MenuItemProp {
 	return func(item *menuItemProps) {
 		name := vendorPropName(vendor, prop)
 		if cur, ok := item.props[name]; ok {
-			item.setProp(name, value, cur)
-			return
+			if reflect.DeepEqual(cur, value) {
+				return
+			}
 		}
+		item.hasVendorProps = true
 		item.props[name] = value
-		item.mark(name)
+		item.markVendor(name)
 	}
 }
 
@@ -574,7 +867,7 @@ func MenuItemHandler(handler MenuEventHandler) MenuItemProp {
 }
 
 func vendorPropName(vendor, prop string) string {
-	return fmt.Sprintf("x-%v-%v", vendor, prop)
+	return "x-" + vendor + "-" + prop
 }
 
 var errCycleMove = errors.New("cannot move menu item under itself or a descendant")
@@ -627,19 +920,22 @@ func (item *MenuItem) getChildren() []int {
 
 // setChildren updates the item's children list. If this causes the
 // item's "children-display" property to change (e.g. by adding the
-// first child or removing the last), the property name is returned so
-// that the caller can emit a PropertiesUpdated signal for it.
-func (item *MenuItem) setChildren(c []int) []string {
+// first child or removing the last), it returns true so that the
+// caller can emit a PropertiesUpdated signal for it.
+func (item *MenuItem) setChildren(c []int) bool {
 	item.children = c
+	item.menu.layoutCacheValid = false
 
 	var want string
 	if len(item.children) > 0 {
 		want = "submenu"
 	}
 
-	if cur, _ := item.props["children-display"].(string); cur == want {
-		return nil
+	if item.childrenDisplay == want {
+		return false
 	}
+	item.childrenDisplay = want
 	item.props["children-display"] = want
-	return []string{"children-display"}
+	item.variants.Store(nil)
+	return true
 }

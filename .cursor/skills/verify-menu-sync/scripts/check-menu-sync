@@ -148,7 +148,7 @@ for fn in 'func \(menu \*Menu\) AddChild\(' 'func \(item \*MenuItem\) AddChild\(
   assume "menu lock first in ${fn//\\/}" "$(anchor menuitem.go "$fn"'[^\n]*\n\tdefer (?:item\.)?menu\.lock\(\)\(\)\n')"
 done
 assume "GetLayout holds menu.m while it builds the layout" "$(anchor dbusmenu.go 'func \(menu \*dbusmenu\) GetLayout\('"$BODY"'menu\.m\.Lock\(\)\n\tdefer menu\.m\.Unlock\(\)'"$BODY"'menu\.buildLayout\(parent, recursionDepth, propertyNames\)')"
-assume "buildLayout copies every property into the reply" "$(anchor dbusmenu.go 'func \(menu \*dbusmenu\) buildLayout\('"$BODY"'Properties: mapSlice\(item\.props, nil\)')"
+assume "buildLayout copies every property into the reply" "$(anchor dbusmenu.go 'func \(menu \*dbusmenu\) buildLayout\('"$BODY"'Properties: (?:mapSlice\(item\.props, nil\)|item\.snapshotVariants\(\))')"
 assume "updateLayout emits LayoutUpdated for each node it is given" "$(anchor menu.go 'for _, node := range nodes \{\s*id := node\.getID\(\)\s*err := menu\.item\.conn\.Emit\(menuPath, "com\.canonical\.dbusmenu\.LayoutUpdated"')"
 assume "getParent returns the menu when item.parent is 0" "$(anchor menuitem.go 'func \(item \*MenuItem\) getParent\(\) menuNode \{'"$BODY"'if item\.parent == 0 \{\s*return item\.menu')"
 assume "AboutToShow returns whether the id is in menu.dirty" "$(anchor dbusmenu.go 'func \(menu \*dbusmenu\) AboutToShow\('"$BODY"'return menu\.dirty\.Contains\(id\), nil')"
