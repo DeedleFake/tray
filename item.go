@@ -201,11 +201,9 @@ func (item *Item) onWatcherNameOwnerChanged(sig *dbus.Signal) {
 	if sig.Name != "org.freedesktop.DBus.NameOwnerChanged" || len(sig.Body) != 3 {
 		return
 	}
+	// A watcher leaving matters too: the item falls back to the other
+	// watcher if it is still running.
 	name, _ := sig.Body[0].(string)
-	newOwner, _ := sig.Body[2].(string)
-	if newOwner == "" {
-		return
-	}
 	for _, space := range spaces {
 		if name != watcherName(space) {
 			continue

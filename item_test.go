@@ -223,3 +223,31 @@ func TestItemReregistersWhenWatcherRestartsDuringRegister(t *testing.T) {
 	waitRegistered(t, (<-restarted).registered)
 }
 
+// TestItemFallsBackWhenWatcherLeaves registers with the freedesktop
+// watcher while the KDE one is also up, then stops the freedesktop one.
+// The item must register with the KDE watcher.
+func TestItemFallsBackWhenWatcherLeaves(t *testing.T) {
+	addr := startBus(t)
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", addr)
+
+	probe, err := dbus.Connect(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { probe.Close() })
+
+	fd, fdConn := startWatcher(t, addr, fdWatcherName, nil)
+	kde, _ := startWatcher(t, addr, kdeWatcherName, nil)
+	item, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = item.Close() })
+	waitRegistered(t, fd.registered)
+
+	if err := fdConn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitNameOwner(t, probe, fdWatcherName, false)
+	waitRegistered(t, kde.registered)
+}
