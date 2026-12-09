@@ -541,3 +541,41 @@ func TestConcurrentSetPropsSignalInCommitOrder(t *testing.T) {
 		t.Fatalf("host's last PropertiesChanged has Title %v, the item has %q", last, stored)
 	}
 }
+
+// TestRequestActivationAfterRemove checks that RequestActivation sends
+// ItemActivationRequested for a live item and nothing for a removed one.
+func TestRequestActivationAfterRemove(t *testing.T) {
+	menu, menuObj, _, view := newHostedMenu(t, &sendStall{})
+	live, err := menu.AddChild(MenuItemLabel("live"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	removed, err := menu.AddChild(MenuItemLabel("removed"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := removed.Remove(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := removed.RequestActivation(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := live.RequestActivation(2); err != nil {
+		t.Fatal(err)
+	}
+	// A call as a barrier for the signals sent before it.
+	if err := callTimeout(menuObj, menuInter+".AboutToShow", int32(live.id)).Err; err != nil {
+		t.Fatal(err)
+	}
+
+	var got []int32
+	for _, msg := range view.snapshot() {
+		if msg.Type == dbus.TypeSignal && member(msg) == "ItemActivationRequested" {
+			got = append(got, msg.Body[0].(int32))
+		}
+	}
+	if !slices.Equal(got, []int32{int32(live.id)}) {
+		t.Fatalf("ItemActivationRequested for %v, want only the live item %d", got, live.id)
+	}
+}

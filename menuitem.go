@@ -471,7 +471,14 @@ func (item *MenuItem) emitChildrenDisplayUpdated() error {
 // RequestActivation sends a request to the environment that item be
 // activated. What exactly this means is dependent on the environment
 // and situation.
+// It does nothing for an item that has been removed.
 func (item *MenuItem) RequestActivation(timestamp uint32) error {
+	item.menu.m.RLock()
+	defer item.menu.m.RUnlock()
+
+	if _, ok := item.menu.nodes[item.id]; !ok {
+		return nil
+	}
 	return item.menu.item.conn.Emit(
 		menuPath,
 		"com.canonical.dbusmenu.ItemActivationRequested",
