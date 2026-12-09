@@ -262,7 +262,11 @@ func (p *itemPropsStore) Introspection(iface string) []introspect.Property {
 }
 
 func (p *itemPropsStore) commit(mask uint16, next *itemState) error {
+	// Emit under mu too, or concurrent commits can send their signals in
+	// the opposite order from their stores.
 	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	cur := p.state.Load()
 	merged := &itemState{
 		category:            cur.category,
@@ -327,7 +331,6 @@ func (p *itemPropsStore) commit(mask uint16, next *itemState) error {
 		merged.itemIsMenu = next.itemIsMenu
 	}
 	p.state.Store(merged)
-	p.mu.Unlock()
 
 	changed := emptyVariantMap
 	if mask&itemPropScalarMask != 0 {
@@ -497,7 +500,11 @@ func (p *menuPropsStore) Introspection(iface string) []introspect.Property {
 }
 
 func (p *menuPropsStore) commit(mask uint8, next *menuState) error {
+	// Emit under mu too, or concurrent commits can send their signals in
+	// the opposite order from their stores.
 	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	cur := p.state.Load()
 	merged := &menuState{
 		textDirection: cur.textDirection,
@@ -514,7 +521,6 @@ func (p *menuPropsStore) commit(mask uint8, next *menuState) error {
 		merged.iconThemePath = slices.Clone(next.iconThemePath)
 	}
 	p.state.Store(merged)
-	p.mu.Unlock()
 
 	changed := make(map[string]dbus.Variant, 3)
 	if mask&menuPropTextDirection != 0 {
