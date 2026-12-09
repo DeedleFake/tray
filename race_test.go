@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/godbus/dbus/v5"
-	"github.com/godbus/dbus/v5/prop"
 )
 
 // newTestItem returns an Item with exported properties whose D-Bus
@@ -105,11 +104,9 @@ func TestMenuIconThemePathConcurrentWithGet(t *testing.T) {
 	menu := newTestMenu(t)
 	menu.item = item
 	item.menu = menu
-	props, err := prop.Export(item.conn, menuPath, menuPropsMap)
-	if err != nil {
+	if err := menu.exportProps(); err != nil {
 		t.Fatal(err)
 	}
-	menu.props = props
 
 	paths := [][]string{{"/a", "/b"}, {"/c", "/d"}}
 	item.SetProps(ItemMenuIconThemePath(paths[0]))

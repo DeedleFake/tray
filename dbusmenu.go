@@ -1,9 +1,7 @@
 package tray
 
 import (
-	"errors"
 	"fmt"
-	"maps"
 	"reflect"
 	"strings"
 
@@ -58,6 +56,19 @@ const flagReplyOwed dbus.Flags = 0x80
 // opt-in, and there is no second list to keep in sync.
 var replyingMethods = methodsTaking(reflect.TypeFor[*dbusmenu](), reflect.TypeFor[dbus.Message]())
 
+var (
+	rootLayoutProps = map[string]dbus.Variant{
+		"children-display": dbus.MakeVariantWithSignature("submenu", sigString),
+	}
+	hdrSigLayout     = dbus.MakeVariantWithSignature(sigGetLayoutReply, sigSignature)
+	hdrSigGroupProps = dbus.MakeVariantWithSignature(sigGetGroupPropsReply, sigSignature)
+	hdrSigString     = dbus.MakeVariantWithSignature(sigString, sigSignature)
+	hdrSigBool       = dbus.MakeVariantWithSignature(sigBool, sigSignature)
+	hdrSigInt32      = dbus.MakeVariantWithSignature(sigInt32, sigSignature)
+	hdrSigBytes      = dbus.MakeVariantWithSignature(sigBytes, sigSignature)
+	hdrSigShortcut   = dbus.MakeVariantWithSignature(sigShortcut, sigSignature)
+)
+
 func methodsTaking(t, param reflect.Type) set.Set[string] {
 	s := make(set.Set[string])
 	for m := range t.Methods() {
@@ -95,31 +106,34 @@ func claimMenuReplies(msg *dbus.Message) {
 // reply sends v as the reply to call and returns it, so that the reply
 // body is always exactly what the method returns. The caller must hold
 // menu.m.
-func reply[T any](menu *dbusmenu, call dbus.Message, v T) (T, *dbus.Error) {
-	menu.send(call, v)
+func reply[T any](menu *dbusmenu, call dbus.Message, sig dbus.Variant, v T) (T, *dbus.Error) {
+	if call.Flags&flagReplyOwed != 0 {
+		menu.send(call, sig, v)
+	}
 	return v, nil
 }
 
-func reply2[T, U any](menu *dbusmenu, call dbus.Message, v T, u U) (T, U, *dbus.Error) {
-	menu.send(call, v, u)
+func reply2[T, U any](menu *dbusmenu, call dbus.Message, sig dbus.Variant, v T, u U) (T, U, *dbus.Error) {
+	if call.Flags&flagReplyOwed != 0 {
+		menu.send(call, sig, v, u)
+	}
 	return v, u, nil
 }
 
 // send builds the reply the same way godbus's handleCall does. Errors
 // stay with godbus, which sends them regardless of the flags.
-func (menu *dbusmenu) send(call dbus.Message, body ...any) {
+func (menu *dbusmenu) send(call dbus.Message, sig dbus.Variant, body ...any) {
 	if call.Flags&flagReplyOwed == 0 {
 		return
 	}
-	h := map[dbus.HeaderField]dbus.Variant{
-		dbus.FieldReplySerial: dbus.MakeVariant(call.Serial()),
-		dbus.FieldSignature:   dbus.MakeVariant(dbus.SignatureOf(body...)),
-	}
+	h := make(map[dbus.HeaderField]dbus.Variant, 3)
+	h[dbus.FieldReplySerial] = dbus.MakeVariantWithSignature(call.Serial(), sigUint32)
+	h[dbus.FieldSignature] = sig
 	if s, ok := call.Headers[dbus.FieldSender]; ok {
 		h[dbus.FieldDestination] = s
 	}
 	c := menu.item.conn.Send(&dbus.Message{Type: dbus.TypeMethodReply, Headers: h, Body: body}, nil)
-	if c.Err != nil {
+	if c.Err != nil && debugEnabled {
 		logger.Error("write menu reply", "err", c.Err)
 	}
 }
@@ -128,7 +142,7 @@ func (menu *dbusmenu) buildLayout(item *MenuItem, depth int, props []string) men
 	if item == nil {
 		return menuLayout{
 			ID:         0,
-			Properties: map[string]any{"children-display": "submenu"},
+			Properties: rootLayoutProps,
 			Children:   menu.buildChildren(item, depth, props),
 		}
 	}
@@ -138,12 +152,12 @@ func (menu *dbusmenu) buildLayout(item *MenuItem, depth int, props []string) men
 
 	return menuLayout{
 		ID:         item.id,
-		Properties: mapSlice(item.props, nil), // Workaround for possible bug in the GNOME extension.
+		Properties: item.snapshotVariants(), // Always include all properties; workaround for possible bug in the GNOME extension.
 		Children:   menu.buildChildren(item, depth, props),
 	}
 }
 
-func (menu *dbusmenu) buildChildren(parent *MenuItem, depth int, props []string) []any {
+func (menu *dbusmenu) buildChildren(parent *MenuItem, depth int, props []string) []dbus.Variant {
 	if depth == 0 { // -1 is infinite, so check is exactly to 0.
 		return nil
 	}
@@ -157,11 +171,15 @@ func (menu *dbusmenu) buildChildren(parent *MenuItem, depth int, props []string)
 
 	menu.dirty.Remove(parentID)
 
-	children := make([]any, 0, len(ids))
+	if len(ids) == 0 {
+		return nil
+	}
+
+	children := make([]dbus.Variant, 0, len(ids))
 	for _, id := range ids {
 		child := menu.nodes[id]
 		if child != nil {
-			children = append(children, menu.buildLayout(child, depth-1, props))
+			children = append(children, dbus.MakeVariantWithSignature(menu.buildLayout(child, depth-1, props), sigMenuLayout))
 		}
 	}
 
@@ -169,7 +187,9 @@ func (menu *dbusmenu) buildChildren(parent *MenuItem, depth int, props []string)
 }
 
 func (menu *dbusmenu) GetLayout(call dbus.Message, parentID int, recursionDepth int, propertyNames []string) (uint32, menuLayout, *dbus.Error) {
-	logger.Info("menu method", "name", "GetLayout", "parentID", parentID, "propertyNames", propertyNames)
+	if debugEnabled {
+		logger.Info("menu method", "name", "GetLayout", "parentID", parentID, "propertyNames", propertyNames)
+	}
 
 	// TODO: Find a way to do this without locking it.
 	menu.m.Lock()
@@ -181,43 +201,77 @@ func (menu *dbusmenu) GetLayout(call dbus.Message, parentID int, recursionDepth 
 		if parent == nil {
 			return menu.revision, menuLayout{}, dbus.MakeFailedError(fmt.Errorf("unknown node with ID %v", parentID))
 		}
+	} else if recursionDepth < 0 && menu.layoutCacheValid && len(menu.dirty) == 0 {
+		return reply2(menu, call, hdrSigLayout, menu.revision, menu.layoutCache)
 	}
 
-	return reply2(menu, call, menu.revision, menu.buildLayout(parent, recursionDepth, propertyNames))
+	layout := menu.buildLayout(parent, recursionDepth, propertyNames)
+	if parent == nil && recursionDepth < 0 {
+		menu.layoutCache = layout
+		menu.layoutCacheValid = true
+	}
+
+	return reply2(menu, call, hdrSigLayout, menu.revision, layout)
 }
 
 func (menu *dbusmenu) GetGroupProperties(call dbus.Message, ids []int, propertyNames []string) ([]menuProps, *dbus.Error) {
-	logger.Info("menu method", "name", "GetGroupProperties", "ids", ids, "propertyNames", propertyNames)
+	if debugEnabled {
+		logger.Info("menu method", "name", "GetGroupProperties", "ids", ids, "propertyNames", propertyNames)
+	}
 
 	menu.m.RLock()
 	defer menu.m.RUnlock()
 
-	items := maps.Values(menu.nodes)
-	if len(ids) != 0 {
-		items = func(yield func(*MenuItem) bool) {
-			for _, id := range ids {
-				item := menu.nodes[id]
-				if item != nil && !yield(item) {
-					return
-				}
+	var r []menuProps
+	if len(ids) == 0 {
+		r = make([]menuProps, 0, len(menu.nodes))
+		for _, item := range menu.nodes {
+			item.m.RLock()
+			r = append(r, menuProps{
+				ID:         item.id,
+				Properties: item.snapshotVariants(), // Always include all properties; workaround for possible bug in the GNOME extension.
+			})
+			item.m.RUnlock()
+		}
+	} else {
+		r = make([]menuProps, 0, len(ids))
+		for _, id := range ids {
+			item := menu.nodes[id]
+			if item == nil {
+				continue
 			}
+			item.m.RLock()
+			r = append(r, menuProps{
+				ID:         item.id,
+				Properties: item.snapshotVariants(), // Always include all properties; workaround for possible bug in the GNOME extension.
+			})
+			item.m.RUnlock()
 		}
 	}
+	return reply(menu, call, hdrSigGroupProps, r)
+}
 
-	var r []menuProps
-	for item := range items {
-		item.m.RLock()
-		r = append(r, menuProps{
-			ID:         item.id,
-			Properties: mapSlice(item.props, nil), // Workaround for possible bug in the GNOME extension.
-		})
-		item.m.RUnlock()
+func menuPropHeaderSig(name string, val any) dbus.Variant {
+	switch name {
+	case "label", "type", "icon-name", "toggle-type", "children-display":
+		return hdrSigString
+	case "enabled", "visible":
+		return hdrSigBool
+	case "toggle-state":
+		return hdrSigInt32
+	case "icon-data":
+		return hdrSigBytes
+	case "shortcut":
+		return hdrSigShortcut
+	default:
+		return dbus.MakeVariantWithSignature(dbus.SignatureOf(val), sigSignature)
 	}
-	return reply(menu, call, r)
 }
 
 func (menu *dbusmenu) GetProperty(call dbus.Message, id int, name string) (any, *dbus.Error) {
-	logger.Info("menu method", "name", "GetProperty", "id", id, "name", name)
+	if debugEnabled {
+		logger.Info("menu method", "name", "GetProperty", "id", id, "name", name)
+	}
 
 	menu.m.RLock()
 	defer menu.m.RUnlock()
@@ -235,7 +289,11 @@ func (menu *dbusmenu) GetProperty(call dbus.Message, id int, name string) (any, 
 		return nil, dbus.MakeFailedError(fmt.Errorf("property %q not found", name))
 	}
 
-	return reply(menu, call, v)
+	var sig dbus.Variant
+	if call.Flags&flagReplyOwed != 0 {
+		sig = menuPropHeaderSig(name, v)
+	}
+	return reply(menu, call, sig, v)
 }
 
 func (menu *dbusmenu) getHandler(id int) MenuEventHandler {
@@ -267,7 +325,9 @@ func (menu *dbusmenu) event(id int, eventID MenuEventID, data dbus.Variant, time
 }
 
 func (menu *dbusmenu) Event(id int, eventID MenuEventID, data dbus.Variant, timestamp uint32) *dbus.Error {
-	logger.Info("menu method", "name", "Event", "id", id, "eventID", eventID, "data", data, "timestamp", timestamp)
+	if debugEnabled {
+		logger.Info("menu method", "name", "Event", "id", id, "eventID", eventID, "data", data, "timestamp", timestamp)
+	}
 
 	err := menu.event(id, eventID, data, timestamp)
 	if err != nil {
@@ -277,28 +337,31 @@ func (menu *dbusmenu) Event(id int, eventID MenuEventID, data dbus.Variant, time
 }
 
 func (menu *dbusmenu) EventGroup(events []menuEvent) ([]int, *dbus.Error) {
-	logger.Info("menu method", "name", "EventGroup", "events", events)
+	if debugEnabled {
+		logger.Info("menu method", "name", "EventGroup", "events", events)
+	}
 
-	ids := make([]int, 0, len(events))
-	errs := make([]error, 0, len(events))
+	var ids []int
+	var errs error
 	for _, event := range events {
 		err := menu.event(event.ID, event.EventID, event.Data, event.Timestamp)
 		if err != nil {
 			ids = append(ids, event.ID)
-			errs = append(errs, err)
+			errs = joinErr(errs, err)
 		}
 	}
 
-	err := errors.Join(errs...)
-	if err != nil {
-		return ids, dbus.MakeFailedError(err)
+	if errs != nil {
+		return ids, dbus.MakeFailedError(errs)
 	}
 
 	return ids, nil
 }
 
 func (menu *dbusmenu) AboutToShow(id int) (bool, *dbus.Error) {
-	logger.Info("menu method", "name", "AboutToShow", "id", id)
+	if debugEnabled {
+		logger.Info("menu method", "name", "AboutToShow", "id", id)
+	}
 
 	menu.m.RLock()
 	defer menu.m.RUnlock()
@@ -307,11 +370,14 @@ func (menu *dbusmenu) AboutToShow(id int) (bool, *dbus.Error) {
 }
 
 func (menu *dbusmenu) AboutToShowGroup(ids []int) (updates []menuUpdate, invalid []int, derr *dbus.Error) {
-	logger.Info("menu method", "name", "AboutToShowGroup", "ids", ids)
+	if debugEnabled {
+		logger.Info("menu method", "name", "AboutToShowGroup", "ids", ids)
+	}
 
 	menu.m.RLock()
 	defer menu.m.RUnlock()
 
+	updates = make([]menuUpdate, 0, len(ids))
 	for _, id := range ids {
 		if id != 0 {
 			item := menu.nodes[id]
@@ -381,13 +447,13 @@ func (id MenuEventID) ParseVendor() (vendor, event string, ok bool) {
 
 type menuLayout struct {
 	ID         int
-	Properties map[string]any
-	Children   []any
+	Properties map[string]dbus.Variant
+	Children   []dbus.Variant
 }
 
 type menuProps struct {
 	ID         int
-	Properties map[string]any
+	Properties map[string]dbus.Variant
 }
 
 type menuEvent struct {

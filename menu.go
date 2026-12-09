@@ -1,7 +1,6 @@
 package tray
 
 import (
-	"errors"
 	"fmt"
 	"sync"
 
@@ -16,30 +15,22 @@ const (
 	menuInter string          = "com.canonical.dbusmenu"
 )
 
-var (
-	menuPropsMap = prop.Map{
-		menuInter: map[string]*prop.Prop{
-			"Version":       makeConstProp(3),
-			"TextDirection": makeProp(LeftToRight),
-			"Status":        makeProp(Normal),
-			"IconThemePath": makeProp[[]string](nil),
-		},
-	}
-)
-
 // Menu is the menu for a StatusNotifierItem as specififed by the
 // dbusmenu interface. An instance of it is available via [Item.Menu].
 type Menu struct {
 	item  *Item
-	props *prop.Properties
+	props *menuPropsStore
 
-	m        sync.RWMutex
-	id       int
-	nodes    map[int]*MenuItem
-	children []int
-	revision uint32
-	dirty    set.Set[int]
-	handler  MenuEventHandler
+	m                sync.RWMutex
+	id               int
+	nodes            map[int]*MenuItem
+	children         []int
+	revision         uint32
+	dirty            set.Set[int]
+	handler          MenuEventHandler
+	layoutCache      menuLayout
+	layoutCacheValid bool
+	propBuf          menuItemProps
 }
 
 func (item *Item) createMenu() error {
@@ -75,11 +66,11 @@ func (menu *Menu) export() error {
 }
 
 func (menu *Menu) exportProps() error {
-	props, err := prop.Export(menu.item.conn, menuPath, menuPropsMap)
-	if err != nil {
+	p := newMenuPropsStore(menu.item.conn)
+	if err := menu.item.conn.Export(p, menuPath, "org.freedesktop.DBus.Properties"); err != nil {
 		return err
 	}
-	menu.props = props
+	menu.props = p
 	return nil
 }
 
@@ -121,58 +112,71 @@ func (menu *Menu) updateLayout(nodes ...menuNode) error {
 	}
 
 	menu.revision++
+	menu.layoutCacheValid = false
 
-	errs := make([]error, 0, len(nodes))
+	var errs error
 	for _, node := range nodes {
 		id := node.getID()
 		err := menu.item.conn.Emit(menuPath, "com.canonical.dbusmenu.LayoutUpdated", menu.revision, id)
-		errs = append(errs, err)
+		errs = joinErr(errs, err)
 		menu.dirty.Add(id)
 	}
 
-	return errors.Join(errs...)
+	return errs
 }
 
 // TextDirection returns the current value of the menu's TextDirection
 // property.
 func (menu *Menu) TextDirection() TextDirection {
-	return menu.props.GetMust(menuInter, "TextDirection").(TextDirection)
+	return menu.props.state.Load().textDirection
 }
 
 // Status returns the current value of the menu's Status property.
 func (menu *Menu) Status() MenuStatus {
-	return menu.props.GetMust(menuInter, "Status").(MenuStatus)
+	return menu.props.state.Load().status
 }
 
 // IconThemePath returns the current value of the menu's IconThemePath
 // property.
 func (menu *Menu) IconThemePath() []string {
-	return menu.props.GetMust(menuInter, "IconThemePath").([]string)
+	return menu.props.state.Load().iconThemePath
 }
 
-func (item *itemProps) setMenu(prop string, v any) {
-	defer func() {
-		r := recover()
-		if r != nil {
-			logger.Error("panic setting menu property", "property", prop, "value", v, "err", r)
-		}
-	}()
-
-	item.menu.props.SetMust(menuInter, prop, v)
-}
+var (
+	itemMenuTextDirLTR  ItemProp = func(item *itemProps) { item.menuState.textDirection = LeftToRight; item.menuMask |= menuPropTextDirection }
+	itemMenuTextDirRTL  ItemProp = func(item *itemProps) { item.menuState.textDirection = RightToLeft; item.menuMask |= menuPropTextDirection }
+	itemMenuStatusNorm  ItemProp = func(item *itemProps) { item.menuState.status = Normal; item.menuMask |= menuPropStatus }
+	itemMenuStatusNotic ItemProp = func(item *itemProps) { item.menuState.status = Notice; item.menuMask |= menuPropStatus }
+)
 
 // ItemMenuTextDirection sets the item's associated menu's
 // TextDirection property.
 func ItemMenuTextDirection(direction TextDirection) ItemProp {
-	return func(item *itemProps) {
-		item.setMenu("TextDirection", direction)
+	switch direction {
+	case LeftToRight:
+		return itemMenuTextDirLTR
+	case RightToLeft:
+		return itemMenuTextDirRTL
+	default:
+		return func(item *itemProps) {
+			item.menuState.textDirection = direction
+			item.menuMask |= menuPropTextDirection
+		}
 	}
 }
 
 // ItemMenuStatus sets the item's associated menu's Status property.
 func ItemMenuStatus(status MenuStatus) ItemProp {
-	return func(item *itemProps) {
-		item.setMenu("Status", status)
+	switch status {
+	case Normal:
+		return itemMenuStatusNorm
+	case Notice:
+		return itemMenuStatusNotic
+	default:
+		return func(item *itemProps) {
+			item.menuState.status = status
+			item.menuMask |= menuPropStatus
+		}
 	}
 }
 
@@ -180,8 +184,8 @@ func ItemMenuStatus(status MenuStatus) ItemProp {
 // IconThemePath property.
 func ItemMenuIconThemePath(path []string) ItemProp {
 	return func(item *itemProps) {
-		item.setMenu("IconThemePath", []string(nil))
-		item.setMenu("IconThemePath", path)
+		item.menuState.iconThemePath = path
+		item.menuMask |= menuPropIconThemePath
 	}
 }
 
@@ -201,10 +205,10 @@ type menuNode interface {
 	lock() func()
 	getID() int
 	getChildren() []int
-	// setChildren updates the node's children list and returns the
-	// names of any properties that were changed as a result, so that
-	// callers can emit the appropriate PropertiesUpdated signals.
-	setChildren([]int) []string
+	// setChildren updates the node's children list and reports whether
+	// the node's "children-display" property changed as a result, so
+	// that callers can emit the appropriate PropertiesUpdated signal.
+	setChildren([]int) bool
 }
 
 func (menu *Menu) lock() func() {
@@ -220,7 +224,8 @@ func (menu *Menu) getChildren() []int {
 	return menu.children
 }
 
-func (menu *Menu) setChildren(c []int) []string {
+func (menu *Menu) setChildren(c []int) bool {
 	menu.children = c
-	return nil
+	menu.layoutCacheValid = false
+	return false
 }
