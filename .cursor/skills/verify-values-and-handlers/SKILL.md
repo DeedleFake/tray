@@ -79,7 +79,7 @@ The harness does not cover a typed nil handler. `ItemHandler(ActivateHandler(nil
 
 ## Keep it in step with the code
 
-Sync commit: `22acd23` (the harness was last confirmed to cover the code at this commit)
+Sync commit: `6b63b4d` (the harness was last confirmed to cover the code at this commit)
 
 Covered code:
 
