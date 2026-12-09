@@ -116,9 +116,6 @@ func fvTreeSpec() *fvSpec {
 			{Name: "CycleMoveRejected", Step: fvCycleMoveRejected},
 			{Name: "RemovedNotActivated", Step: fvRemovedNotActivated},
 		},
-		Known: map[string]string{
-			"RemovedNotActivated": "RequestActivation takes no lock and does not check Menu.nodes",
-		},
 	}
 }
 

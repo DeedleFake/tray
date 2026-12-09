@@ -25,6 +25,8 @@ var (
 	sigMenuLayout         = dbus.ParseSignatureMust("(ia{sv}av)")
 	sigGetLayoutReply     = dbus.ParseSignatureMust("u(ia{sv}av)")
 	sigGetGroupPropsReply = dbus.ParseSignatureMust("a(ia{sv})")
+	sigVariant            = dbus.ParseSignatureMust("v")
+	sigVariantMap         = dbus.ParseSignatureMust("a{sv}")
 
 	emptyVariantMap  = map[string]dbus.Variant{}
 	emptyStringSlice = []string{}
@@ -208,7 +210,7 @@ func (s *itemState) all() map[string]dbus.Variant {
 
 type itemPropsStore struct {
 	conn  *dbus.Conn
-	mu    sync.Mutex
+	mu    sync.RWMutex
 	state atomic.Pointer[itemState]
 }
 
@@ -218,30 +220,38 @@ func newItemPropsStore(conn *dbus.Conn) *itemPropsStore {
 	return p
 }
 
-func (p *itemPropsStore) Get(iface, property string) (dbus.Variant, *dbus.Error) {
+func (p *itemPropsStore) Get(call dbus.Message, iface, property string) (dbus.Variant, *dbus.Error) {
 	if iface != itemInter && iface != itemInter2 {
 		return dbus.Variant{}, prop.ErrIfaceNotFound
 	}
+
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
 	s := p.state.Load()
 	if cached := s.allCache.Load(); cached != nil {
 		v, ok := (*cached)[property]
 		if !ok {
 			return dbus.Variant{}, prop.ErrPropNotFound
 		}
-		return v, nil
+		return reply(p.conn, call, hdrSigVariant, v)
 	}
 	v, ok := s.get(property)
 	if !ok {
 		return dbus.Variant{}, prop.ErrPropNotFound
 	}
-	return v, nil
+	return reply(p.conn, call, hdrSigVariant, v)
 }
 
-func (p *itemPropsStore) GetAll(iface string) (map[string]dbus.Variant, *dbus.Error) {
+func (p *itemPropsStore) GetAll(call dbus.Message, iface string) (map[string]dbus.Variant, *dbus.Error) {
 	if iface != itemInter && iface != itemInter2 {
 		return nil, prop.ErrIfaceNotFound
 	}
-	return p.state.Load().all(), nil
+
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	return reply(p.conn, call, hdrSigVariantMap, p.state.Load().all())
 }
 
 func (p *itemPropsStore) Set(iface, property string, _ dbus.Variant) *dbus.Error {
@@ -262,7 +272,11 @@ func (p *itemPropsStore) Introspection(iface string) []introspect.Property {
 }
 
 func (p *itemPropsStore) commit(mask uint16, next *itemState) error {
+	// Emit under mu too, or concurrent commits can send their signals in
+	// the opposite order from their stores.
 	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	cur := p.state.Load()
 	merged := &itemState{
 		category:            cur.category,
@@ -327,7 +341,6 @@ func (p *itemPropsStore) commit(mask uint16, next *itemState) error {
 		merged.itemIsMenu = next.itemIsMenu
 	}
 	p.state.Store(merged)
-	p.mu.Unlock()
 
 	changed := emptyVariantMap
 	if mask&itemPropScalarMask != 0 {
@@ -443,7 +456,7 @@ func (s *menuState) all() map[string]dbus.Variant {
 
 type menuPropsStore struct {
 	conn  *dbus.Conn
-	mu    sync.Mutex
+	mu    sync.RWMutex
 	state atomic.Pointer[menuState]
 }
 
@@ -453,30 +466,38 @@ func newMenuPropsStore(conn *dbus.Conn) *menuPropsStore {
 	return p
 }
 
-func (p *menuPropsStore) Get(iface, property string) (dbus.Variant, *dbus.Error) {
+func (p *menuPropsStore) Get(call dbus.Message, iface, property string) (dbus.Variant, *dbus.Error) {
 	if iface != menuInter {
 		return dbus.Variant{}, prop.ErrIfaceNotFound
 	}
+
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
 	s := p.state.Load()
 	if cached := s.allCache.Load(); cached != nil {
 		v, ok := (*cached)[property]
 		if !ok {
 			return dbus.Variant{}, prop.ErrPropNotFound
 		}
-		return v, nil
+		return reply(p.conn, call, hdrSigVariant, v)
 	}
 	v, ok := s.get(property)
 	if !ok {
 		return dbus.Variant{}, prop.ErrPropNotFound
 	}
-	return v, nil
+	return reply(p.conn, call, hdrSigVariant, v)
 }
 
-func (p *menuPropsStore) GetAll(iface string) (map[string]dbus.Variant, *dbus.Error) {
+func (p *menuPropsStore) GetAll(call dbus.Message, iface string) (map[string]dbus.Variant, *dbus.Error) {
 	if iface != menuInter {
 		return nil, prop.ErrIfaceNotFound
 	}
-	return p.state.Load().all(), nil
+
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	return reply(p.conn, call, hdrSigVariantMap, p.state.Load().all())
 }
 
 func (p *menuPropsStore) Set(iface, property string, _ dbus.Variant) *dbus.Error {
@@ -497,7 +518,11 @@ func (p *menuPropsStore) Introspection(iface string) []introspect.Property {
 }
 
 func (p *menuPropsStore) commit(mask uint8, next *menuState) error {
+	// Emit under mu too, or concurrent commits can send their signals in
+	// the opposite order from their stores.
 	p.mu.Lock()
+	defer p.mu.Unlock()
+
 	cur := p.state.Load()
 	merged := &menuState{
 		textDirection: cur.textDirection,
@@ -514,7 +539,6 @@ func (p *menuPropsStore) commit(mask uint8, next *menuState) error {
 		merged.iconThemePath = slices.Clone(next.iconThemePath)
 	}
 	p.state.Store(merged)
-	p.mu.Unlock()
 
 	changed := make(map[string]dbus.Variant, 3)
 	if mask&menuPropTextDirection != 0 {

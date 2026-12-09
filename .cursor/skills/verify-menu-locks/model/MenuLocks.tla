@@ -211,15 +211,21 @@ MoveTail(c, dst, src, fn) ==
 Getter(x) == RLock(x, "menuitem.go MenuItem.Label and the other getters: item.m.RLock()")
              \o RUnlock(x, "menuitem.go MenuItem.Label and the other getters: deferred item.m.RUnlock()")
 
+\* MenuItem.RequestActivation: RLock Menu.m around the nodes lookup and the
+\* emit.
+RequestActivation == RLock(Root, "menuitem.go MenuItem.RequestActivation: menu.m.RLock()")
+                     \o Emit("menuitem.go MenuItem.RequestActivation: conn.Emit ItemActivationRequested")
+                     \o RUnlock(Root, "menuitem.go MenuItem.RequestActivation: deferred menu.m.RUnlock()")
+
 \* Item.SetProps(ItemMenuHandler(..)): the prop callback locks Menu.m.
 MenuHandler == Lock(Root, "menu.go ItemMenuHandler: defer item.menu.lock()()")
                \o Unlock(Root, "menu.go ItemMenuHandler: deferred menu unlock")
 
 -----------------------------------------------------------------------------
 (* Host calls, dbusmenu.go. godbus handleCall runs each on its own         *)
-(* goroutine. GetLayout, GetGroupProperties, and GetProperty write their   *)
-(* reply with conn.Send before their deferred unlocks. For the others,     *)
-(* godbus writes the reply after the method returns.                       *)
+(* goroutine. GetLayout, GetGroupProperties, GetProperty, and AboutToShow  *)
+(* write their reply with conn.Send before their deferred unlocks. For the *)
+(* others, godbus writes the reply after the method returns.               *)
 
 \* GetLayout(parentID, -1): Lock Menu.m, then buildLayout and
 \* buildChildren read-lock each item while they walk its children, so an
@@ -237,7 +243,7 @@ GetLayoutHead(pid) == Lock(Root, "dbusmenu.go GetLayout: menu.m.Lock()")
                       \o <<Plan("GetLayout", pid, 0, "dbusmenu.go GetLayout: menu.nodes[parentID]")>>
 GetLayoutTail(pid) ==
   (IF pid # Root /\ pid \notin nodes THEN <<>>
-   ELSE Walk(pid, MaxItems + 1) \o Send("dbusmenu.go GetLayout: reply2(menu, call, ..)"))
+   ELSE Walk(pid, MaxItems + 1) \o Send("dbusmenu.go GetLayout: reply2(menu.item.conn, call, ..)"))
   \o Unlock(Root, "dbusmenu.go GetLayout: deferred menu.m.Unlock()")
 
 \* GetGroupProperties(nil, ..): RLock Menu.m, then each item in turn.
@@ -248,7 +254,7 @@ GroupTail ==
   Cat([i \in 1..Len(ns) |->
          RLock(ns[i], "dbusmenu.go GetGroupProperties: item.m.RLock()")
          \o RUnlock(ns[i], "dbusmenu.go GetGroupProperties: item.m.RUnlock()")])
-  \o Send("dbusmenu.go GetGroupProperties: reply(menu, call, r)")
+  \o Send("dbusmenu.go GetGroupProperties: reply(menu.item.conn, call, r)")
   \o RUnlock(Root, "dbusmenu.go GetGroupProperties: deferred menu.m.RUnlock()")
 
 \* GetProperty(id, ..): RLock Menu.m, then the item.
@@ -257,7 +263,7 @@ PropHead(x) == RLock(Root, "dbusmenu.go GetProperty: menu.m.RLock()")
 PropTail(x) ==
   (IF x \in nodes
    THEN RLock(x, "dbusmenu.go GetProperty: item.m.RLock()")
-        \o Send("dbusmenu.go GetProperty: reply(menu, call, v)")
+        \o Send("dbusmenu.go GetProperty: reply(menu.item.conn, call, v)")
         \o RUnlock(x, "dbusmenu.go GetProperty: deferred item.m.RUnlock()")
    ELSE <<>>)
   \o RUnlock(Root, "dbusmenu.go GetProperty: deferred menu.m.RUnlock()")
@@ -284,7 +290,10 @@ EventTail(x) ==
   \o Reply
 
 \* AboutToShow and AboutToShowGroup: RLock Menu.m around a lookup.
+\* AboutToShow also sends its reply and may emit LayoutUpdated under it.
 ShowProg == RLock(Root, "dbusmenu.go AboutToShow: menu.m.RLock()")
+            \o Send("dbusmenu.go AboutToShow: sendReply(menu.item.conn, call, ..)")
+            \o Emit("dbusmenu.go AboutToShow: conn.Emit LayoutUpdated")
             \o RUnlock(Root, "dbusmenu.go AboutToShow: deferred menu.m.RUnlock()")
 ShowGroupProg ==
   RLock(Root, "dbusmenu.go AboutToShowGroup: menu.m.RLock()")
@@ -435,6 +444,7 @@ AppAppends == \E p \in AppProcs, c \in Known, d \in {Root} \cup Known : StartApp
 AppMovesBefore == \E p \in AppProcs, c, s \in Known : c # s /\ StartApp(p, MoveHead(c, 0, s))
 AppReads == \E p \in AppProcs, x \in Known : StartApp(p, Getter(x))
 AppSetsMenuHandler == \E p \in AppProcs : StartApp(p, MenuHandler)
+AppRequestsActivation == \E p \in AppProcs : StartApp(p, RequestActivation)
 
 HostGetsLayout == \E p \in CallProcs, x \in {Root} \cup Known : StartCall(p, GetLayoutHead(x))
 HostGetsGroup == \E p \in CallProcs : StartCall(p, GroupHead)
@@ -464,6 +474,7 @@ Next ==
   \/ Run
   \/ AppSetsProps \/ AppAddsToMenu \/ AppAddsToItem \/ AppRemoves
   \/ AppAppends \/ AppMovesBefore \/ AppReads \/ AppSetsMenuHandler
+  \/ AppRequestsActivation
   \/ HostGetsLayout \/ HostGetsGroup \/ HostGetsProperty \/ HostSendsEvent
   \/ HostShows \/ HostShowsGroup
 

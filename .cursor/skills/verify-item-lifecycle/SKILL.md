@@ -1,11 +1,11 @@
 ---
 name: verify-item-lifecycle
-description: Model-check that deedles.dev/tray's Item lifecycle closes the bus connection when New fails after connecting, never calls RegisterStatusNotifierItem before the item and menu are exported, tears the connection down on Close, stays registered if the StatusNotifierWatcher disappears and comes back or another watcher is still up, and joins its watcher goroutine on Close, using a TLA+ model whose code facts are read from item.go, menu.go, and statusnotifieritem.go. Use when a change touches New, initProtoData, export, exportProps, exportIntrospect, createMenu, Menu.export, SetProps, emit, Close, the StatusNotifierItem host methods, watcher registration, watchWatcher, serveWatcherWatch, onWatcherNameOwnerChanged, watcherDone, watcherWG, or the connection options in New, or when running /verify-item-lifecycle.
+description: Model-check that deedles.dev/tray's Item lifecycle closes the bus connection when New fails after connecting, never calls RegisterStatusNotifierItem before the item and menu are exported, tears the connection down on Close, stays registered if the StatusNotifierWatcher disappears and comes back, including during the first register, or another watcher is still up, and joins its watcher goroutine on Close, using a TLA+ model whose code facts are read from item.go, menu.go, and statusnotifieritem.go. Use when a change touches New, initProtoData, export, exportProps, exportIntrospect, createMenu, Menu.export, SetProps, emit, Close, the StatusNotifierItem host methods, watcher registration, watchWatcher, serveWatcherWatch, onWatcherNameOwnerChanged, watcherDone, watcherWG, or the connection options in New, or when running /verify-item-lifecycle.
 ---
 
 # Verify item lifecycle
 
-`New` opens a session bus connection, takes a name, exports the item and its menu, may emit property signals, and only then registers with a StatusNotifierWatcher. After a successful register, `watchWatcher` adds a `NameOwnerChanged` match for both watcher names and starts `serveWatcherWatch`, which re-registers when a watcher name gets a new owner. `Close` closes `watcherDone`, closes the connection, and waits for that goroutine. The model in `model/ItemLifecycle.tla` checks that a failed `New` does not leave the connection or a requested name open, that registration never starts before the exports, that `Close` tears the connection down and joins the goroutine, and that a live item stays registered while a watcher is up, including after the watcher that accepted it disappears and comes back. TLC, the TLA+ model checker, tries every order of those steps within the bounds below. Tests only cover the orders someone wrote down.
+`New` opens a session bus connection, takes a name, exports the item and its menu, may emit property signals, and only then registers with a StatusNotifierWatcher. Right before that register, `watchWatcher` adds a `NameOwnerChanged` match for both watcher names and starts `serveWatcherWatch`, which re-registers when a watcher name gets a new owner or loses its owner. `Close` closes `watcherDone`, closes the connection, and waits for that goroutine. The model in `model/ItemLifecycle.tla` checks that a failed `New` does not leave the connection or a requested name open, that registration never starts before the exports, that `Close` tears the connection down and joins the goroutine, and that a live item stays registered while a watcher is up, including after the watcher that accepted it disappears and comes back. TLC, the TLA+ model checker, tries every order of those steps within the bounds below. Tests only cover the orders someone wrote down.
 
 ## Run it
 
@@ -36,8 +36,8 @@ Each property is an invariant over every reachable state.
 | `FailedNewClosesConn` | If `New` returns an error after `ConnectSessionBus` succeeded, the session bus connection is closed and no well-known or unique name is still held. | The caller never gets an `*Item`, so it cannot call `Close`. The process keeps a session bus connection and may keep `org.freedesktop.StatusNotifierItem-<pid>-<n>`, and a half-exported item can stay on the bus. |
 | `ExportBeforeRegister` | `RegisterStatusNotifierItem` is never called before the StatusNotifierItem interfaces, properties, and introspect data, and the dbusmenu, are exported. | A watcher or host finds the item, then looks up `/StatusNotifierItem` or `/StatusNotifierMenu` and finds nothing. |
 | `CloseTearsDown` | After `Close()`, the bus connection is closed and no requested name is still held. | `Close` returns, the caller thinks the item is gone, and the name and icon stay on the bus. |
-| `RegisteredSurvivesWatcherRestart` | When the watcher that accepted the item is on the bus, a live `Item` is in that watcher's registered list, including after that watcher has disappeared and come back. The only allowed gap is a `NameOwnerChanged` the goroutine has queued but not handled yet. | The tray icon vanishes when the watcher restarts and never comes back, even though the process is still running. Known finding, see below. |
-| `StillRegisteredWhileAnyWatcherUp` | While either watcher name is on the bus, a live `Item` is registered with one that is up, after every watcher change the item was watching for. | The icon is gone while a watcher that would show it is running. Known finding, see below. |
+| `RegisteredSurvivesWatcherRestart` | When the watcher that accepted the item is on the bus, a live `Item` is in that watcher's registered list, including after that watcher has disappeared and come back. The only allowed gap is a `NameOwnerChanged` the goroutine has queued but not handled yet. | The tray icon vanishes when the watcher restarts and never comes back, even though the process is still running. |
+| `StillRegisteredWhileAnyWatcherUp` | While either watcher name is on the bus, a live `Item` is registered with one that is up, after every watcher change the item was watching for. | The icon is gone while a watcher that would show it is running. |
 | `CloseJoinsWatch` | `Close` returns only after `serveWatcherWatch` has exited. | A handler re-registers after `Close`, or the goroutine leaks. |
 | `NoDeadlock` | Every state has a next step. Terminal states take a no-op `Done` step. | Not a product bug by itself; it means the model got stuck and a pass of the other properties no longer covers every path. |
 
@@ -51,15 +51,15 @@ The script sets the bounds. Raise one with an environment variable when a change
 - `MAX_HOST_CALLS=1`: at most one host call among `Activate`, `SecondaryActivate`, `ContextMenu`, and `Scroll`.
 - `MAX_RESTARTS=1`: the watcher that accepted the item can disappear once and come back once, at any point from the register until `Close` returns.
 
-The model starts with every combination of the two watcher names being on the bus or not, then runs one `New`. Watchers do not appear or disappear before the register. From the register on, including the window before `watchWatcher` adds its match, the watcher that accepted the item can drop and return. The other watcher, if it was also up, stays as it was.
+The model starts with every combination of the two watcher names being on the bus or not, then runs one `New`. Watchers do not appear or disappear before the register. From the register on, the watcher that accepted the item can drop and return. With `WatchBeforeRegister` FALSE that includes the window before `watchWatcher` adds its match. The other watcher, if it was also up, stays as it was.
 
 The model assumes these, and the script stops with `MODEL STALE` when the code no longer matches one of them:
 
-- `New` connects with `dbus.ConnectSessionBus(dbus.WithIncomingInterceptor(claimMenuReplies))`.
+- `New` connects with `dbus.ConnectSessionBus(dbus.WithIncomingInterceptor(claimReplies))`.
 - `initProtoData` treats a failed `RequestName` as non-fatal, falls back to `item.conn.Names()[0]`, and returns nil.
 - `export` tries `org.freedesktop.StatusNotifierWatcher` then `org.kde.StatusNotifierWatcher`, keeps the first success, and returns an error only if both fail.
 - `createMenu` calls `Menu.export`.
-- `watchWatcher` adds a `NameOwnerChanged` match per watcher name and starts `serveWatcherWatch`, and `New` calls it after `export`.
+- `watchWatcher` adds a `NameOwnerChanged` match per watcher name and starts `serveWatcherWatch`. It is called once: in `export` right before `registerWithWatchers`, or in `New` after `export`. `WatchBeforeRegister` says which, and the model has a step for each.
 - `serveWatcherWatch` exits on `watcherDone` and handles each signal in turn, and the handler returns once `watcherDone` is closed.
 - `Close` closes `watcherDone`, and does so before any `conn.Close`.
 
@@ -95,8 +95,8 @@ The script prints `code facts` first. Each is a model constant read from the cod
 | `RegisterAfterExport` | `export` calls `createMenu`, then `SetProps`, then `registerWithWatchers`, `registerWithWatchers` calls `RegisterStatusNotifierItem`, and `export` does not register before `createMenu` | `ExportBeforeRegister` when FALSE |
 | `CloseCallsConnClose` | `Item.Close` calls `item.conn.Close()` | `CloseTearsDown` when FALSE |
 | `ReregistersOnWatcherRestart` | `watcherOwnerMatch` matches `NameOwnerChanged`, and `onWatcherNameOwnerChanged` calls `registerWithWatchers`. TRUE is the current code. | `RegisteredSurvivesWatcherRestart` when FALSE |
-| `WatchBeforeRegister` | `New` calls `watchWatcher` before `export`, or `export` calls it before `registerWithWatchers`. FALSE on the current code. | `RegisteredSurvivesWatcherRestart` |
-| `ReregistersOnWatcherLoss` | `onWatcherNameOwnerChanged` does not return early on an empty new owner, so losing a watcher also re-registers. FALSE on the current code. | `StillRegisteredWhileAnyWatcherUp` |
+| `WatchBeforeRegister` | `New` calls `watchWatcher` before `export`, or `export` calls it before `registerWithWatchers`. TRUE is the current code. | `RegisteredSurvivesWatcherRestart` when FALSE |
+| `ReregistersOnWatcherLoss` | `onWatcherNameOwnerChanged` does not return early on an empty new owner, so losing a watcher also re-registers. TRUE is the current code. | `StillRegisteredWhileAnyWatcherUp` when FALSE |
 | `CloseWaitsForWatch` | `Close` calls `item.watcherWG.Wait()`. TRUE is the current code. | `CloseJoinsWatch` when FALSE |
 
 When a check fails or says `MODEL STALE`, compare the facts and assumptions with a run on `master`:
@@ -112,7 +112,7 @@ A new way for `New` to fail after connecting, or a new path that re-registers wi
 
 | Model action | Code |
 |---|---|
-| `ConnectOK`, `ConnectFail` | `New`: `dbus.ConnectSessionBus(dbus.WithIncomingInterceptor(claimMenuReplies))` |
+| `ConnectOK`, `ConnectFail` | `New`: `dbus.ConnectSessionBus(dbus.WithIncomingInterceptor(claimReplies))` |
 | `RequestWellKnown`, `RequestFallback` | `initProtoData`: `RequestName`, or the fallback to `item.conn.Names()[0]` |
 | `ExportIfacesOK`, `ExportIfacesFail` | `export`: `conn.Export` of both StatusNotifierItem interfaces |
 | `ExportPropsOK`, `ExportPropsFail` | `exportProps` |
@@ -120,7 +120,9 @@ A new way for `New` to fail after connecting, or a new path that re-registers wi
 | `CreateMenuOK`, `CreateMenuFail` | `createMenu` → `Menu.export` of dbusmenu methods, properties, and introspect |
 | `InitSetPropsOK`, `InitSetPropsFail` | the initial `SetProps` in `export`, which may emit property signals before registration |
 | `RegisterFDWins`, `RegisterKDEWins`, `RegisterBothMiss` | `registerWithWatchers`, called from `export` after the initial `SetProps` |
-| `WatchOK`, `WatchFail` | `watchWatcher` in `New` after `export`: the matches and the goroutine, or an `AddMatchSignal` error and `New`'s deferred `Close` |
+| `WatchEarlyOK`, `WatchEarlyFail` | with `WatchBeforeRegister`, `watchWatcher` in `export` right before `registerWithWatchers`: the matches and the goroutine, or an `AddMatchSignal` error and `New`'s deferred `Close` |
+| `WatchOK`, `WatchFail` | without `WatchBeforeRegister`, `watchWatcher` in `New` after `export`. With it, `WatchOK` is `New` returning |
+| `FailNew` (shared by every failure action) | `New`'s deferred `item.Close()`: closes `watcherDone` if the goroutine runs, and the connection. The goroutine then exits in `WatchExit`. |
 | `FinishEarlyReg` | only with `RegisterAfterExport` FALSE: `New` finishes after a successful early register and the later export steps |
 | `AppSetProps` | `Item.SetProps` and `emit` after `New` returns |
 | `HostActivate`, `HostSecondaryActivate`, `HostContextMenu`, `HostScroll` | `statusnotifieritem.go` methods, which call the `Handler` if one is set |
@@ -135,19 +137,12 @@ The model leaves out a second `New` on the same process, `ReleaseName` without `
 
 ## Findings
 
-The main run holds `FailedNewClosesConn`, `ExportBeforeRegister`, `CloseTearsDown`, `CloseJoinsWatch`, and `NoDeadlock`. Two properties are known findings. Both are narrow and leave the icon missing until the app restarts or another watcher change happens. The code is not changed here.
+The main run holds every property. Two findings from earlier runs are fixed, and their control runs keep them visible:
 
-**`RegisteredSurvivesWatcherRestart`: a watcher restart between the register and `watchWatcher` is missed.** `New` registers inside `export` and only adds the `NameOwnerChanged` match afterward. TLC's shortest path, in the code's words:
+- `RegisteredSurvivesWatcherRestart` failed when the watcher restarted between the register and `watchWatcher`, because `New` only added the `NameOwnerChanged` match after `export` had registered. `export` now calls `watchWatcher` right before `registerWithWatchers`. The control with `WatchBeforeRegister` FALSE shows the old path: `New` registers with freedesktop, that watcher restarts with an empty list before the match exists, and `New` returns an item no watcher lists.
+- `StillRegisteredWhileAnyWatcherUp` failed when the freedesktop watcher left while the kde one stayed up, because `onWatcherNameOwnerChanged` returned early on an empty new owner. It now re-registers on a loss too, which falls back to the watcher still running. The control with `ReregistersOnWatcherLoss` FALSE shows the old path.
 
-1. `New` connects, takes its name, exports everything, and `registerWithWatchers` registers with `org.freedesktop.StatusNotifierWatcher`.
-2. That watcher leaves the bus and its name is claimed again. The replacement's list is empty. The bus sends `NameOwnerChanged`, but the item has no match yet, so it never arrives.
-3. `watchWatcher` adds the match. `New` returns a live `Item` that no watcher lists, and nothing re-registers it.
-
-The fix the model checks, `WatchBeforeRegister`, starts the watch before the first register.
-
-**`StillRegisteredWhileAnyWatcherUp`: losing the accepting watcher does not fall back to the other one.** With both watcher names up, the item registers with the freedesktop watcher. When that watcher leaves, `onWatcherNameOwnerChanged` returns early on the empty new owner, so the item stays registered nowhere while `org.kde.StatusNotifierWatcher` is still running. TLC's shortest path: `New` succeeds and registers with freedesktop, `watchWatcher` adds the match, then the freedesktop watcher drops with kde still up. On most desktops one process owns both names and they leave together, which makes this rare. The fix the model checks, `ReregistersOnWatcherLoss`, calls `registerWithWatchers` on a loss too.
-
-`TestFailedNewClosesConn`, `TestItemReregistersWhenWatcherRestarts`, and `TestCloseStopsWatcherWatch` check the paths that hold on a real bus.
+`TestFailedNewClosesConn`, `TestItemReregistersWhenWatcherRestarts`, `TestItemReregistersWhenWatcherRestartsDuringRegister`, `TestItemFallsBackWhenWatcherLeaves`, and `TestCloseStopsWatcherWatch` check these paths on a real bus.
 
 ## Break tests
 
@@ -156,12 +151,14 @@ The fix the model checks, `WatchBeforeRegister`, starts the watch before the fir
 | `New`'s deferred `item.Close()` removed | `FailedNewClosesConn` |
 | `Close` stops calling `conn.Close()` | `CloseTearsDown` |
 | `Close` drops `watcherWG.Wait()` | `CloseJoinsWatch` |
-| the handler stops calling `registerWithWatchers` | `RegisteredSurvivesWatcherRestart` and `StillRegisteredWhileAnyWatcherUp`, with their fixes on |
+| the handler stops calling `registerWithWatchers` | `RegisteredSurvivesWatcherRestart` |
 | `export` registers before `createMenu` | `ExportBeforeRegister` |
+| `watchWatcher` moves back to `New` after `export` | `RegisteredSurvivesWatcherRestart` |
+| the handler returns early again on an empty new owner | `StillRegisteredWhileAnyWatcherUp` |
 
 ## Keep it in step with the code
 
-Sync commit: `22acd23` (the model was last confirmed to describe the covered code at this commit)
+Sync commit: `6b63b4d` (the model was last confirmed to describe the covered code at this commit)
 
 Covered code:
 

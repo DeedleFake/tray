@@ -22,6 +22,7 @@ const (
 const (
 	itemInter  = "org.freedesktop.StatusNotifierItem"
 	itemInter2 = "org.kde.StatusNotifierItem"
+	propsInter = "org.freedesktop.DBus.Properties"
 )
 
 var (
@@ -50,7 +51,7 @@ type Item struct {
 // them set will likely not be useful, however, if it isn't completely
 // broken depending on the desktop environment.
 func New(props ...ItemProp) (*Item, error) {
-	conn, err := dbus.ConnectSessionBus(dbus.WithIncomingInterceptor(claimMenuReplies))
+	conn, err := dbus.ConnectSessionBus(dbus.WithIncomingInterceptor(claimReplies))
 	if err != nil {
 		return nil, fmt.Errorf("connect to session bus: %w", err)
 	}
@@ -72,11 +73,6 @@ func New(props ...ItemProp) (*Item, error) {
 	err = item.export(props)
 	if err != nil {
 		return nil, fmt.Errorf("export StatusNotifierItem: %w", err)
-	}
-
-	err = item.watchWatcher()
-	if err != nil {
-		return nil, fmt.Errorf("watch StatusNotifierWatcher: %w", err)
 	}
 
 	return &item, nil
@@ -132,6 +128,13 @@ func (item *Item) export(props []ItemProp) error {
 	err = item.SetProps(props...)
 	if err != nil {
 		return fmt.Errorf("set properties: %w", err)
+	}
+
+	// Watch before registering, or a watcher that restarts in between
+	// drops the item without the NameOwnerChanged ever arriving.
+	err = item.watchWatcher()
+	if err != nil {
+		return fmt.Errorf("watch StatusNotifierWatcher: %w", err)
 	}
 
 	return item.registerWithWatchers()
@@ -199,11 +202,9 @@ func (item *Item) onWatcherNameOwnerChanged(sig *dbus.Signal) {
 	if sig.Name != "org.freedesktop.DBus.NameOwnerChanged" || len(sig.Body) != 3 {
 		return
 	}
+	// A watcher leaving matters too: the item falls back to the other
+	// watcher if it is still running.
 	name, _ := sig.Body[0].(string)
-	newOwner, _ := sig.Body[2].(string)
-	if newOwner == "" {
-		return
-	}
 	for _, space := range spaces {
 		if name != watcherName(space) {
 			continue
@@ -222,7 +223,7 @@ func (item *Item) onWatcherNameOwnerChanged(sig *dbus.Signal) {
 
 func (item *Item) exportProps() error {
 	p := newItemPropsStore(item.conn)
-	if err := item.conn.Export(p, itemPath, "org.freedesktop.DBus.Properties"); err != nil {
+	if err := item.conn.Export(p, itemPath, propsInter); err != nil {
 		return err
 	}
 	item.props = p

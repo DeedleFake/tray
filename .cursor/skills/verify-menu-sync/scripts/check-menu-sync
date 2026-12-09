@@ -47,9 +47,7 @@ CONTROLS=(
 KNOWN_FINDINGS=()
 if [[ $HOST == qt ]]; then
   PROPERTIES=(QtLayoutConverges PropsConverge RevisionsIncrease LabelChangeKeepsMenuOpen)
-  # Properties the current code is known to break, as
-  # PROPERTY:FIX_CONSTANT. See Findings in SKILL.md.
-  KNOWN_FINDINGS=(QtLayoutConverges:ShowFollowsWithLayout)
+  CONTROLS+=(QtLayoutConverges:ShowFollowsWithLayout=FALSE)
 else
   PROPERTIES=(LayoutConverges PropsConverge RevisionsIncrease LabelChangeKeepsMenuOpen)
   CONTROLS+=(
@@ -78,15 +76,17 @@ flag RemoveSignalsLayout "$(anchor menuitem.go 'func \(item \*MenuItem\) Remove\
 flag AppendSignalsLayout "$(anchor menuitem.go 'func appendChild\('"$BODY$TOP"'updateLayout\(')"
 flag MoveBeforeSignalsLayout "$(anchor menuitem.go 'func \(item \*MenuItem\) MoveBefore\('"$BODY$TOP"'updateLayout\(')"
 flag SetPropsSignalsProps "$(anchor menuitem.go 'func \(item \*MenuItem\) SetProps\('"$BODY$TOP"'emitPropertiesUpdated\(')"
-# LateReply is the negation of REPLY_UNDER_LOCK: TRUE unless the
-# props-carrying methods write their reply under Menu.m and godbus's own
-# reply is switched off for them.
+# LateReply is the negation of REPLY_UNDER_LOCK: TRUE unless GetLayout,
+# GetGroupProperties, and AboutToShow write their reply under Menu.m and
+# godbus's own reply is switched off for them. verify-menu-replies checks
+# the handoff in full.
 REPLY_UNDER_LOCK=$(all \
-  "$(anchor item.go 'func New\('"$BODY"'dbus\.ConnectSessionBus\(dbus\.WithIncomingInterceptor\(claimMenuReplies\)\)')" \
-  "$(anchor dbusmenu.go 'func claimMenuReplies\('"$BODY"'msg\.Flags \|= dbus\.FlagNoReplyExpected \| flagReplyOwed')" \
-  "$(anchor dbusmenu.go 'func \(menu \*dbusmenu\) send\('"$BODY"'conn\.Send\(')" \
-  "$(anchor dbusmenu.go 'func \(menu \*dbusmenu\) GetLayout\(call dbus\.Message,'"$BODY"'\n\treturn reply2\(menu, call, ')" \
-  "$(anchor dbusmenu.go 'func \(menu \*dbusmenu\) GetGroupProperties\(call dbus\.Message,'"$BODY"'\n\treturn reply\(menu, call, ')")
+  "$(anchor item.go 'func New\('"$BODY"'dbus\.ConnectSessionBus\(dbus\.WithIncomingInterceptor\(claimReplies\)\)')" \
+  "$(anchor dbusmenu.go 'func claimReplies\('"$BODY"'msg\.Flags \|= dbus\.FlagNoReplyExpected \| flagReplyOwed')" \
+  "$(anchor dbusmenu.go 'func sendReply\('"$BODY"'conn\.Send\(')" \
+  "$(anchor dbusmenu.go 'func \(menu \*dbusmenu\) GetLayout\(call dbus\.Message,'"$BODY"'\n\treturn reply2\(menu\.item\.conn, call, ')" \
+  "$(anchor dbusmenu.go 'func \(menu \*dbusmenu\) GetGroupProperties\(call dbus\.Message,'"$BODY"'\n\treturn reply\(menu\.item\.conn, call, ')" \
+  "$(anchor dbusmenu.go 'func \(menu \*dbusmenu\) AboutToShow\(call dbus\.Message,'"$BODY"'\n\tmenu\.m\.RLock\(\)\n\tdefer menu\.m\.RUnlock\(\)\n'"$BODY"'\n\tsendReply\(menu\.item\.conn, call, hdrSigBool, ')")
 flag LateReply "$(not "$REPLY_UNDER_LOCK")"
 flag SetPropsSignalsLayout "$(anchor menuitem.go 'func \(item \*MenuItem\) SetProps\('"$BODY"'updateLayout\(')"
 
@@ -135,10 +135,15 @@ assume "GetLayout holds menu.m while it builds the layout" "$(anchor dbusmenu.go
 assume "buildLayout copies every property into the reply" "$(anchor dbusmenu.go 'func \(menu \*dbusmenu\) buildLayout\('"$BODY"'Properties: (?:mapSlice\(item\.props, nil\)|item\.snapshotVariants\(\))')"
 assume "updateLayout emits LayoutUpdated for each node it is given" "$(anchor menu.go 'for _, node := range nodes \{\s*id := node\.getID\(\)\s*err := menu\.item\.conn\.Emit\(menuPath, "com\.canonical\.dbusmenu\.LayoutUpdated"')"
 assume "getParent returns the menu when item.parent is 0" "$(anchor menuitem.go 'func \(item \*MenuItem\) getParent\(\) menuNode \{'"$BODY"'if item\.parent == 0 \{\s*return item\.menu')"
-assume "AboutToShow returns whether the id is in menu.dirty" "$(anchor dbusmenu.go 'func \(menu \*dbusmenu\) AboutToShow\('"$BODY"'return menu\.dirty\.Contains\(id\), nil')"
+show='func \(menu \*dbusmenu\) AboutToShow\('"$BODY"
+assume "AboutToShow replies whether the id is in menu.dirty" "$(all \
+  "$(anchor dbusmenu.go "$show"'\n\tneedUpdate := menu\.dirty\.Contains\(id\)\n'"$BODY"'\n\treturn needUpdate, nil\n\}')" \
+  "$(not "$(anchor dbusmenu.go "$show"'sendReply\((?!menu\.item\.conn, call, hdrSigBool, needUpdate\))')")")"
+assume "AboutToShow sends its reply before LayoutUpdated" "$(not "$(anchor dbusmenu.go "$show"'LayoutUpdated'"$BODY"'sendReply\(')")"
 
-# TRUE when AboutToShow emits LayoutUpdated. Plasma's importer drops the
-# first LayoutUpdated after a true reply or an empty menu, so it needs one.
-flag ShowFollowsWithLayout "$(anchor dbusmenu.go 'func \(menu \*dbusmenu\) AboutToShow\('"$BODY"'(?:LayoutUpdated|updateLayout\()')"
+# TRUE when AboutToShow emits LayoutUpdated for the id at the current
+# revision when it replies true or the node has no children. Plasma's
+# importer drops the first LayoutUpdated after either, so it needs one.
+flag ShowFollowsWithLayout "$(anchor dbusmenu.go "$show"'if id == 0 \{\s*node = \(\*Menu\)\(menu\)\s*\} else if item := menu\.nodes\[id\]; item != nil \{\s*node = item\s*\}\s*if node != nil && \(needUpdate \|\| len\(node\.getChildren\(\)\) == 0\) \{\s*err := menu\.item\.conn\.Emit\(menuPath, "com\.canonical\.dbusmenu\.LayoutUpdated", menu\.revision, id\)')"
 
 tlc_main

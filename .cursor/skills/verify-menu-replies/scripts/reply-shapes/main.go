@@ -1,15 +1,16 @@
-// Command reply-shapes reads the package's *dbusmenu methods that take a
-// dbus.Message, the methods claimMenuReplies hands the reply to, and
-// prints how each one returns. verify-menu-replies turns the result into
-// two model constants.
+// Command reply-shapes reads the package's exported methods that take a
+// dbus.Message on *dbusmenu, *menuPropsStore, and *itemPropsStore, the
+// methods claimReplies hands the reply to, and prints how each one
+// replies. verify-menu-replies turns the result into two model constants.
 //
-//	method NAME locked=BOOL via-reply=BOOL
+//	method RECEIVER.NAME locked=BOOL via-reply=BOOL
 //
-// locked is true when the method takes menu.m with Lock or RLock and
-// defers the matching unlock before any return, so a reply written by a
-// return statement is written under menu.m. via-reply is true when every
-// return either returns a reply or reply2 call, or returns a non-nil
-// error in its last result, so every success is written by the method.
+// locked is true when the method takes its lock (menu.m on *dbusmenu, p.mu
+// on the stores) with Lock or RLock and defers the matching unlock before
+// any return that can succeed or top-level sendReply call, so its reply is
+// written under that lock. via-reply is true when every return either returns a reply
+// or reply2 call, returns a non-nil error in its last result, or follows
+// a top-level sendReply call, so every success is written by the method.
 //
 // usage: go run reply-shapes/main.go PACKAGE_DIR
 package main
@@ -47,10 +48,14 @@ func main() {
 		}
 		for _, d := range file.Decls {
 			fn, ok := d.(*ast.FuncDecl)
-			if !ok || fn.Body == nil || !fn.Name.IsExported() || !isDbusmenuMethod(fn) || !takesMessage(fn) {
+			if !ok || fn.Body == nil || !fn.Name.IsExported() || !takesMessage(fn) {
 				continue
 			}
-			lines = append(lines, fmt.Sprintf("method %s locked=%t via-reply=%t", fn.Name.Name, locked(fn), viaReply(fn)))
+			recv, field := receiver(fn)
+			if field == "" {
+				continue
+			}
+			lines = append(lines, fmt.Sprintf("method %s.%s locked=%t via-reply=%t", recv, fn.Name.Name, locked(fn, field), viaReply(fn)))
 		}
 	}
 	sort.Strings(lines)
@@ -59,16 +64,29 @@ func main() {
 	}
 }
 
-func isDbusmenuMethod(fn *ast.FuncDecl) bool {
+// lockFields is the field holding the lock each replying receiver
+// type takes.
+var lockFields = map[string]string{
+	"dbusmenu":       "m",
+	"menuPropsStore": "mu",
+	"itemPropsStore": "mu",
+}
+
+// receiver returns the receiver's type name and its lock field, or an
+// empty field for a type that is not a replying receiver.
+func receiver(fn *ast.FuncDecl) (string, string) {
 	if fn.Recv == nil || len(fn.Recv.List) != 1 {
-		return false
+		return "", ""
 	}
 	star, ok := fn.Recv.List[0].Type.(*ast.StarExpr)
 	if !ok {
-		return false
+		return "", ""
 	}
 	id, ok := star.X.(*ast.Ident)
-	return ok && id.Name == "dbusmenu"
+	if !ok {
+		return "", ""
+	}
+	return id.Name, lockFields[id.Name]
 }
 
 func takesMessage(fn *ast.FuncDecl) bool {
@@ -82,8 +100,9 @@ func takesMessage(fn *ast.FuncDecl) bool {
 	return false
 }
 
-// menuMCall reports the method name when e is menu.m.NAME().
-func menuMCall(e ast.Expr) string {
+// lockCall reports the method name when e is RECV.FIELD.NAME(), with
+// RECV the method's receiver variable.
+func lockCall(e ast.Expr, recv, field string) string {
 	call, ok := e.(*ast.CallExpr)
 	if !ok || len(call.Args) != 0 {
 		return ""
@@ -93,40 +112,79 @@ func menuMCall(e ast.Expr) string {
 		return ""
 	}
 	m, ok := sel.X.(*ast.SelectorExpr)
-	if !ok || m.Sel.Name != "m" {
+	if !ok || m.Sel.Name != field {
 		return ""
 	}
-	if x, ok := m.X.(*ast.Ident); !ok || x.Name != "menu" {
+	if x, ok := m.X.(*ast.Ident); !ok || x.Name != recv {
 		return ""
 	}
 	return sel.Sel.Name
 }
 
-func hasReturn(n ast.Node) bool {
+// isSendReply reports whether s is a top-level sendReply(...) call.
+func isSendReply(s ast.Stmt) bool {
+	es, ok := s.(*ast.ExprStmt)
+	if !ok {
+		return false
+	}
+	call, ok := es.X.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	id, ok := call.Fun.(*ast.Ident)
+	return ok && id.Name == "sendReply"
+}
+
+// hasSuccessReturn reports whether n holds a return that can succeed:
+// anything but a return of a non-nil error with no reply call.
+func hasSuccessReturn(n ast.Node) bool {
 	found := false
 	ast.Inspect(n, func(n ast.Node) bool {
-		switch n.(type) {
+		switch n := n.(type) {
 		case *ast.FuncLit:
 			return false
 		case *ast.ReturnStmt:
-			found = true
+			found = !errorReturn(n)
 		}
 		return !found
 	})
 	return found
 }
 
-func locked(fn *ast.FuncDecl) bool {
+func isReplyCall(e ast.Expr) bool {
+	call, ok := e.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	id, ok := call.Fun.(*ast.Ident)
+	return ok && (id.Name == "reply" || id.Name == "reply2")
+}
+
+// errorReturn reports whether r returns a non-nil error in its last
+// result without a reply call.
+func errorReturn(r *ast.ReturnStmt) bool {
+	if len(r.Results) == 0 || (len(r.Results) == 1 && isReplyCall(r.Results[0])) {
+		return false
+	}
+	id, isIdent := r.Results[len(r.Results)-1].(*ast.Ident)
+	return !(isIdent && id.Name == "nil")
+}
+
+func locked(fn *ast.FuncDecl, field string) bool {
+	if len(fn.Recv.List[0].Names) != 1 {
+		return false
+	}
+	recv := fn.Recv.List[0].Names[0].Name
 	stmts := fn.Body.List
 	for i := 0; i+1 < len(stmts); i++ {
-		if hasReturn(stmts[i]) {
+		if hasSuccessReturn(stmts[i]) || isSendReply(stmts[i]) {
 			return false
 		}
 		es, ok := stmts[i].(*ast.ExprStmt)
 		if !ok {
 			continue
 		}
-		lock := menuMCall(es.X)
+		lock := lockCall(es.X, recv, field)
 		if lock != "Lock" && lock != "RLock" {
 			continue
 		}
@@ -134,7 +192,7 @@ func locked(fn *ast.FuncDecl) bool {
 		if !ok {
 			return false
 		}
-		unlock := menuMCall(ds.Call)
+		unlock := lockCall(ds.Call, recv, field)
 		return (lock == "Lock" && unlock == "Unlock") || (lock == "RLock" && unlock == "RUnlock")
 	}
 	return false
@@ -142,32 +200,25 @@ func locked(fn *ast.FuncDecl) bool {
 
 func viaReply(fn *ast.FuncDecl) bool {
 	ok := true
-	ast.Inspect(fn.Body, func(n ast.Node) bool {
-		switch n := n.(type) {
-		case *ast.FuncLit:
-			return false
-		case *ast.ReturnStmt:
-			if !returnOK(n) {
-				ok = false
-			}
+	for _, s := range fn.Body.List {
+		if isSendReply(s) {
+			return ok
 		}
-		return true
-	})
+		ast.Inspect(s, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.FuncLit:
+				return false
+			case *ast.ReturnStmt:
+				if !returnOK(n) {
+					ok = false
+				}
+			}
+			return true
+		})
+	}
 	return ok
 }
 
 func returnOK(r *ast.ReturnStmt) bool {
-	if len(r.Results) == 1 {
-		if call, ok := r.Results[0].(*ast.CallExpr); ok {
-			if id, ok := call.Fun.(*ast.Ident); ok && (id.Name == "reply" || id.Name == "reply2") {
-				return true
-			}
-		}
-	}
-	if len(r.Results) == 0 {
-		return false
-	}
-	last := r.Results[len(r.Results)-1]
-	id, isIdent := last.(*ast.Ident)
-	return !(isIdent && id.Name == "nil")
+	return (len(r.Results) == 1 && isReplyCall(r.Results[0])) || errorReturn(r)
 }

@@ -67,7 +67,7 @@ func (menu *Menu) export() error {
 
 func (menu *Menu) exportProps() error {
 	p := newMenuPropsStore(menu.item.conn)
-	if err := menu.item.conn.Export(p, menuPath, "org.freedesktop.DBus.Properties"); err != nil {
+	if err := menu.item.conn.Export(p, menuPath, propsInter); err != nil {
 		return err
 	}
 	menu.props = p

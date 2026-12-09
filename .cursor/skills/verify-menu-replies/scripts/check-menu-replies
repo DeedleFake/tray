@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Model-checks model/MenuReplies.tla with TLC: how godbus and the tray
 # answer one method call while SetProps emits. The code-fact constants
-# are read from claimMenuReplies, reply, reply2, send, the replying
-# methods' return shapes, and the godbus source in the module cache.
+# are read from claimReplies, replyingMethods, reply, reply2, sendReply,
+# the replying methods' reply shapes, and the godbus source in the module
+# cache.
 # usage: check-menu-replies [--only PROPERTY]
 set -euo pipefail
 
@@ -14,9 +15,8 @@ KNOWN_FINDINGS=()
 # Each code fact must matter: with it FALSE, a property must fail.
 CONTROLS=(
   NoReplyWhenCallerOptedOut:ClaimSkipsNoReply=FALSE
-  ExactlyOneAnswerWhenExpected:ClaimChecksPath=FALSE
+  ExactlyOneAnswerWhenExpected:ClaimChecksMethod=FALSE
   ExactlyOneAnswerWhenExpected:ClaimChecksIface=FALSE
-  ExactlyOneAnswerWhenExpected:ClaimChecksMember=FALSE
   ExactlyOneAnswerWhenExpected:ClaimSetsOwed=FALSE
   NoReplyWhenCallerOptedOut:SendChecksOwed=FALSE
   ExactlyOneAnswerWhenExpected:RepliesViaReply=FALSE
@@ -32,20 +32,21 @@ fi
 # shellcheck source=../../../fv/tlc.sh
 source "$(git rev-parse --show-toplevel)/.cursor/fv/tlc.sh"
 
-claim="func claimMenuReplies\(msg \*dbus\.Message\) \{$BODY"
+claim="func claimReplies\(msg \*dbus\.Message\) \{$BODY"
 flag ClaimSkipsNoReply "$(anchor dbusmenu.go "$claim"'msg\.Flags&dbus\.FlagNoReplyExpected != 0 \{\s*return\s*\}')"
-flag ClaimChecksPath "$(anchor dbusmenu.go "$claim"'if path != menuPath \{\s*return\s*\}')"
-flag ClaimChecksIface "$(anchor dbusmenu.go "$claim"'if iface, ok := msg\.Headers\[dbus\.FieldInterface\]\.Value\(\)\.\(string\); ok && iface != menuInter \{\s*return\s*\}')"
-flag ClaimChecksMember "$(anchor dbusmenu.go "$claim"'if !replyingMethods\.Contains\(member\) \{\s*return\s*\}')"
+flag ClaimChecksMethod "$(anchor dbusmenu.go "$claim"'want, ok := replyingMethods\[replyingMethod\{path: path, member: member\}\]\s*if !ok \{\s*return\s*\}')"
+flag ClaimChecksIface "$(all \
+  "$(anchor dbusmenu.go "$claim"'want, ok := replyingMethods\[')" \
+  "$(anchor dbusmenu.go "$claim"'if iface, ok := msg\.Headers\[dbus\.FieldInterface\]\.Value\(\)\.\(string\); ok && iface != want \{\s*return\s*\}')")"
 flag ClaimSetsOwed "$(anchor dbusmenu.go "$claim"'msg\.Flags \|= (?:dbus\.FlagNoReplyExpected \| flagReplyOwed|flagReplyOwed \| dbus\.FlagNoReplyExpected)\n\}')"
 
-gate='if call\.Flags&flagReplyOwed != 0 \{\s*menu\.send\('
-flag SendChecksOwed "$(
-  if [[ $(anchor dbusmenu.go 'func \(menu \*dbusmenu\) send\(call dbus\.Message[^\n]*\{\s*if call\.Flags&flagReplyOwed == 0 \{\s*return\s*\}') == TRUE ]]; then
-    echo TRUE
-  else
-    all "$(anchor dbusmenu.go 'func reply\[[^\n]*\{\s*'"$gate")" "$(anchor dbusmenu.go 'func reply2\[[^\n]*\{\s*'"$gate")"
-  fi)"
+# sendReply gates itself; reply and reply2 either call only sendReply or
+# gate their own send.
+gate='if call\.Flags&flagReplyOwed != 0 \{\s*sendReply\('
+flag SendChecksOwed "$(all \
+  "$(anchor dbusmenu.go 'func sendReply\(conn \*dbus\.Conn, call dbus\.Message[^\n]*\{\s*if call\.Flags&flagReplyOwed == 0 \{\s*return\s*\}')" \
+  "$(anchor dbusmenu.go 'func reply\[[^\n]*\{\s*(?:'"$gate"'|sendReply\()')" \
+  "$(anchor dbusmenu.go 'func reply2\[[^\n]*\{\s*(?:'"$gate"'|sendReply\()')")"
 
 shapes=$(cd "$ROOT" && go run ./.cursor/skills/verify-menu-replies/scripts/reply-shapes/main.go .) || die "reply-shapes failed"
 echo "replying methods:"
@@ -59,11 +60,18 @@ flag GodbusInterceptsFirst "$(anchor "$GODBUS/conn.go" 'if conn\.inInt != nil \{
 flag GodbusSuccessHonorsFlag "$(anchor "$GODBUS/export.go" 'ret, err := m\.Call\(args\.\.\.\)\s*if err != nil \{\s*conn\.sendError\(err, sender, serial\)\s*return\s*\}\s*if msg\.Flags&FlagNoReplyExpected == 0 \{')"
 
 # Steps the model rests on that are not constants.
-assume "New connects with claimMenuReplies as the incoming interceptor" "$(anchor item.go 'dbus\.ConnectSessionBus\(dbus\.WithIncomingInterceptor\(claimMenuReplies\)\)')"
-assume "replyingMethods is every exported method taking a dbus.Message" "$(anchor dbusmenu.go 'var replyingMethods = methodsTaking\(reflect\.TypeFor\[\*dbusmenu\]\(\), reflect\.TypeFor\[dbus\.Message\]\(\)\)')"
+assume "New connects with claimReplies as the incoming interceptor" "$(anchor item.go 'dbus\.ConnectSessionBus\(dbus\.WithIncomingInterceptor\(claimReplies\)\)')"
+assume "replyingMethods is every exported method taking a dbus.Message on the dbusmenu and both Properties objects" "$(all \
+  "$(anchor dbusmenu.go 'addMethodsTakingMessage\(m, menuPath, menuInter, reflect\.TypeFor\[\*dbusmenu\]\(\)\)')" \
+  "$(anchor dbusmenu.go 'addMethodsTakingMessage\(m, menuPath, propsInter, reflect\.TypeFor\[\*menuPropsStore\]\(\)\)')" \
+  "$(anchor dbusmenu.go 'addMethodsTakingMessage\(m, itemPath, propsInter, reflect\.TypeFor\[\*itemPropsStore\]\(\)\)')" \
+  "$(anchor dbusmenu.go 'func addMethodsTakingMessage\([^\n]*\{\s*msg := reflect\.TypeFor\[dbus\.Message\]\(\)\s*for method := range t\.Methods\(\) \{\s*for in := range method\.Type\.Ins\(\) \{\s*if in == msg \{\s*m\[replyingMethod\{path: path, member: method\.Name\}\] = iface')")"
 assume "godbus sends decode and call errors with sendError, which ignores the flags" "$(all \
   "$(anchor "$GODBUS/export.go" 'args, err := conn\.decodeArguments\(m, sender, msg\)\s*if err != nil \{\s*conn\.sendError\(err, sender, serial\)')" \
   "$(not "$(anchor "$GODBUS/conn.go" 'func \(conn \*Conn\) sendError\((?:(?!\n\}\n).)*?FlagNoReplyExpected')")")"
 assume "SetProps emits ItemsPropertiesUpdated while it holds menu.m" "$(anchor menuitem.go 'func \(item \*MenuItem\) SetProps\([^\n]*\{'"$BODY"'defer item\.menu\.lock\(\)\(\)'"$BODY"'emitPropertiesUpdated')"
+assume "both stores' commit emits PropertiesChanged while it holds p.mu" "$(all \
+  "$(anchor props.go 'func \(p \*itemPropsStore\) commit\([^\n]*\{\n(?:\t\/\/[^\n]*\n)*\tp\.mu\.Lock\(\)\n\tdefer p\.mu\.Unlock\(\)\n'"$BODY"'p\.conn\.Emit\(')" \
+  "$(anchor props.go 'func \(p \*menuPropsStore\) commit\([^\n]*\{\n(?:\t\/\/[^\n]*\n)*\tp\.mu\.Lock\(\)\n\tdefer p\.mu\.Unlock\(\)\n'"$BODY"'p\.conn\.Emit\(')")"
 
 tlc_main

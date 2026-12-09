@@ -39,7 +39,7 @@ State properties hold after every call. Step properties look at one call with th
 | `ChildrenDisplayMatchesChildren` | state | An item with children has `children-display` `submenu` in the typed field and in `props`; a childless one has neither. | A host does not open the item as a submenu, or shows an empty one. |
 | `RemovedIsInert` | step | A call on a removed item changes nothing, sends nothing, and `AddChild` returns no child. | A removed item comes back, or the host gets signals about an id it was told is gone. |
 | `CycleMoveRejected` | step | `AppendChild` and `MoveBefore` refuse a move under the item itself or a descendant, and leave the tree unchanged. | The cycle detaches the moved subtree from the root. |
-| `RemovedNotActivated` | step | `RequestActivation` on a removed item sends no `ItemActivationRequested`. | The host is asked to activate an id it no longer has. Known finding, see below. |
+| `RemovedNotActivated` | step | `RequestActivation` on a removed item sends no `ItemActivationRequested`. | The host is asked to activate an id it no longer has. |
 | `NoPanic` | built in | No call panics. | The app crashes from a call the API allows. |
 
 `Acyclic` and `CycleMoveRejected` walk `parent` ids with the harness's own helper, not the code's `isAncestor`, so a broken `isAncestor` cannot hide its own bug.
@@ -74,24 +74,17 @@ Each property but `NoPanic` was shown to fail on a real mutation of the line it 
 | `appendChild` drops its `isAncestor` guard | `NodesReachable`, `Acyclic`, `CycleMoveRejected` |
 | `removeSubtree` stops recursing into children | `NodesReachable`, `ParentChildAgree` |
 | `MenuItem.setChildren` stops setting `item.childrenDisplay` | `ChildrenDisplayMatchesChildren` |
+| `RequestActivation` drops its `Menu.nodes` check | `RemovedNotActivated` |
 
 `NoPanic` comes from the shared explorer in `.cursor/fv/fv_explore_test.go`. It fails in `verify-values-and-handlers` when `Activate` drops its nil-handler check.
 
 ## Findings
 
-`RemovedNotActivated` is a known finding. `RequestActivation` takes no lock and does not look the item up in `Menu.nodes`, so a held pointer to a removed item still sends the signal:
-
-```go
-i1, _ := menu.AddChild(MenuItemLabel("a"))
-i1.Remove()
-i1.RequestActivation(0) // sends ItemActivationRequested(1, 0)
-```
-
-The harm is low. A host that no longer has id 1 ignores the request. The fix is for `RequestActivation` to return early when `getParent()` is nil.
+None. Every property holds. An earlier run found `RemovedNotActivated`: `RequestActivation` took no lock and did not look the item up in `Menu.nodes`, so a held pointer to a removed item still sent `ItemActivationRequested`. It now read-locks `Menu.m` and returns nil for an item that is not in `Menu.nodes`. `TestRequestActivationAfterRemove` checks it on a real bus.
 
 ## Keep it in step with the code
 
-Sync commit: `22acd23` (the harness was last confirmed to cover the code at this commit)
+Sync commit: `6b63b4d` (the harness was last confirmed to cover the code at this commit)
 
 Covered code:
 

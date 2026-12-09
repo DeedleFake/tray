@@ -12,11 +12,10 @@ BOUNDS=("MaxWriters=${MAX_WRITERS:-2}" "MaxGets=${MAX_GETS:-2}")
 PROPERTIES=(NoLostUpdate GetSeesCurrentSnapshot ChangedSignalsConverge GetReplyNotStale SignalGetSeesCommit)
 # Properties the current code is known to break, as PROPERTY:FIX_CONSTANT.
 # See Findings in SKILL.md.
-KNOWN_FINDINGS=(
-  ChangedSignalsConverge:EmitUnderMu
-  GetReplyNotStale:RepliesOrdered
-)
+KNOWN_FINDINGS=()
 CONTROLS=(
+  ChangedSignalsConverge:EmitUnderMu=FALSE
+  GetReplyNotStale:RepliesOrdered=FALSE
   NoLostUpdate:MergeUnderLock=FALSE
   NoLostUpdate:StoresMerged=FALSE
   GetSeesCurrentSnapshot:FreshCachePerCommit=FALSE
@@ -51,22 +50,59 @@ either() {
   echo FALSE
 }
 [[ -n $(commit_body itemPropsStore) && -n $(commit_body menuPropsStore) ]] || die "cannot find both commit methods in props.go"
+# getter_matches STORE METHOD REGEX: exits 0 when REGEX matches the
+# method, signature line included.
+getter_matches() {
+  perl -0777 -ne 'exit(/(func \(p \*'"$1"'\) '"$2"'\([^\n]*\{\n(?:(?!\n\}\n).)*\n\})/s && $1 =~ /'"$3"'/s ? 0 : 1)' "$ROOT/props.go"
+}
+# getters REGEX: TRUE when REGEX matches all four Get and GetAll methods.
+getters() {
+  local s m
+  for s in itemPropsStore menuPropsStore; do
+    for m in Get GetAll; do
+      getter_matches "$s" "$m" "$1" || { echo FALSE; return; }
+    done
+  done
+  echo TRUE
+}
+# some_getter REGEX: TRUE when REGEX matches any of them.
+some_getter() {
+  local s m
+  for s in itemPropsStore menuPropsStore; do
+    for m in Get GetAll; do
+      getter_matches "$s" "$m" "$1" && { echo TRUE; return; }
+    done
+  done
+  echo FALSE
+}
+# Lock, then defer Unlock, before the load: mu is held to the end of commit.
+LOCK_DEFER='^(?:\t\/\/[^\n]*\n)*\tp\.mu\.Lock\(\)\n\tdefer p\.mu\.Unlock\(\)\n\n\tcur := p\.state\.Load\(\)\n'
 
-flag MergeUnderLock "$(both '^\tp\.mu\.Lock\(\)\n\tcur := p\.state\.Load\(\)\n.*\tp\.state\.Store\(merged\)\n\tp\.mu\.Unlock\(\)\n')"
+flag MergeUnderLock "$(both "(?:$LOCK_DEFER(?!.*p\\.mu\\.Unlock\\(\\)).*\\tp\\.state\\.Store\\(merged\\)\\n|^(?:\\t\\/\\/[^\\n]*\\n)*\\tp\\.mu\\.Lock\\(\\)\\n\\n?\\tcur := p\\.state\\.Load\\(\\)\\n.*\\tp\\.state\\.Store\\(merged\\)\\n\\tp\\.mu\\.Unlock\\(\\)\\n)")"
 flag StoresMerged "$(both 'merged := &\w+State\{.*\tp\.state\.Store\(merged\)\n')"
 flag FreshCachePerCommit "$(all "$(both 'merged := &\w+State\{')" "$(not "$(either 'allCache')")")"
-flag EmitUnderMu "$(both 'p\.conn\.Emit\(.*p\.mu\.Unlock\(\)')"
+flag EmitUnderMu "$(both "(?:$LOCK_DEFER(?!.*p\\.mu\\.Unlock\\(\\)).*p\\.conn\\.Emit\\(|p\\.conn\\.Emit\\(.*p\\.mu\\.Unlock\\(\\))")"
+# Get and GetAll take the call, hold mu for reading from before the load to
+# the return, and write every success reply themselves with reply.
 flag RepliesOrdered "$(all \
-  "$(anchor props.go 'func \(p \*itemPropsStore\) Get\(\w+ dbus\.Message')" \
-  "$(anchor props.go 'func \(p \*menuPropsStore\) Get\(\w+ dbus\.Message')")"
+  "$(getters '^func \([^\n]*\) Get(?:All)?\(call dbus\.Message, ')" \
+  "$(getters '\n\tp\.mu\.RLock\(\)\n\tdefer p\.mu\.RUnlock\(\)\n\n(?:\ts := )?[^\n]*p\.state\.Load\(\)')" \
+  "$(not "$(some_getter '\n\tp\.mu\.RUnlock\(\)')")" \
+  "$(not "$(some_getter '\n\t+return (?!reply\(p\.conn, call, |dbus\.Variant\{\}, prop\.Err|nil, prop\.Err)')")")"
 flag SignalAfterCommit "$(anchor item.go 'func \(item \*Item\) SetProps\(props \.\.\.ItemProp\) error \{'"$BODY"'item\.props\.commit\('"$BODY"'item\.menu\.props\.commit\('"$BODY"'item\.emitSignal\(')"
 
 # Steps the model rests on that are not constants.
 assume "Get and GetAll load the snapshot and read allCache from it" "$(all \
   "$(anchor props.go 'func \(p \*itemPropsStore\) Get\([^\n]*\{'"$BODY"'s := p\.state\.Load\(\)\s*if cached := s\.allCache\.Load\(\); cached != nil')" \
   "$(anchor props.go 'func \(p \*menuPropsStore\) Get\([^\n]*\{'"$BODY"'s := p\.state\.Load\(\)\s*if cached := s\.allCache\.Load\(\); cached != nil')" \
-  "$(anchor props.go 'func \(p \*itemPropsStore\) GetAll\([^\n]*\{'"$BODY"'return p\.state\.Load\(\)\.all\(\), nil')" \
-  "$(anchor props.go 'func \(p \*menuPropsStore\) GetAll\([^\n]*\{'"$BODY"'return p\.state\.Load\(\)\.all\(\), nil')")"
+  "$(anchor props.go 'func \(p \*itemPropsStore\) GetAll\([^\n]*\{'"$BODY"'return (?:reply\(p\.conn, call, \w+, )?p\.state\.Load\(\)\.all\(\)(?:, nil|\))')" \
+  "$(anchor props.go 'func \(p \*menuPropsStore\) GetAll\([^\n]*\{'"$BODY"'return (?:reply\(p\.conn, call, \w+, )?p\.state\.Load\(\)\.all\(\)(?:, nil|\))')")"
+# A reply written in Get only reaches the bus once if claimReplies marks
+# the call; verify-menu-replies checks the claim itself.
+assume "claimReplies covers both stores' methods" "$(all \
+  "$(anchor dbusmenu.go 'addMethodsTakingMessage\(m, menuPath, propsInter, reflect\.TypeFor\[\*menuPropsStore\]\(\)\)')" \
+  "$(anchor dbusmenu.go 'addMethodsTakingMessage\(m, itemPath, propsInter, reflect\.TypeFor\[\*itemPropsStore\]\(\)\)')" \
+  "$(anchor item.go 'dbus\.WithIncomingInterceptor\(claimReplies\)')")"
 assume "all() fills allCache from its own snapshot" "$(all \
   "$(anchor props.go 'func \(s \*itemState\) all\(\)[^\n]*\{'"$BODY"'s\.allCache\.Store\(&m\)')" \
   "$(anchor props.go 'func \(s \*menuState\) all\(\)[^\n]*\{'"$BODY"'s\.allCache\.Store\(&m\)')")"

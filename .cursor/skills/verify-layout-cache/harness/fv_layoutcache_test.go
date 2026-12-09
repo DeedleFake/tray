@@ -256,7 +256,6 @@ func fvCheckedIDs(w *fvWorld) []int {
 }
 
 func fvNoMissedRefresh(w *fvWorld) error {
-	dm := (*dbusmenu)(w.menu)
 	for _, id := range fvCheckedIDs(w) {
 		served, ok := w.aux[id]
 		if !ok || (id != 0 && w.menu.nodes[id] == nil) {
@@ -266,7 +265,7 @@ func fvNoMissedRefresh(w *fvWorld) error {
 		if now == served {
 			continue
 		}
-		need, _ := dm.AboutToShow(id)
+		need := fvAboutToShow(w, id)
 		if !need {
 			return fmt.Errorf("submenu %d changed since the host last fetched it, but AboutToShow(%d) is false\n    fetched %s\n    now     %s", id, id, served, now)
 		}
@@ -274,10 +273,19 @@ func fvNoMissedRefresh(w *fvWorld) error {
 	return nil
 }
 
+// fvAboutToShow asks AboutToShow(id) as a check. AboutToShow can emit
+// LayoutUpdated, and a check must not change what the world has sent.
+func fvAboutToShow(w *fvWorld, id int) bool {
+	n := len(w.sent)
+	need, _ := (*dbusmenu)(w.menu).AboutToShow(dbus.Message{}, id)
+	w.sent = w.sent[:n]
+	return need
+}
+
 func fvAboutToShowGroupAcceptsRoot(w *fvWorld) error {
 	dm := (*dbusmenu)(w.menu)
 	updates, invalid, _ := dm.AboutToShowGroup([]int{0})
-	need, _ := dm.AboutToShow(0)
+	need := fvAboutToShow(w, 0)
 	if slices.Contains(invalid, 0) {
 		return fmt.Errorf("AboutToShowGroup([0]) reports 0 as invalid")
 	}
@@ -298,7 +306,7 @@ func fvAboutToShowGroupMatches(w *fvWorld) error {
 			wantInvalid = append(wantInvalid, id)
 			continue
 		}
-		need, _ := dm.AboutToShow(id)
+		need := fvAboutToShow(w, id)
 		wantUpdates = append(wantUpdates, menuUpdate{ID: id, NeedUpdate: need})
 	}
 	if fmt.Sprint(updates) != fmt.Sprint(wantUpdates) || fmt.Sprint(invalid) != fmt.Sprint(wantInvalid) {

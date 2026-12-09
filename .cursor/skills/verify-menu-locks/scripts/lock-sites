@@ -66,9 +66,10 @@ sub steps {
     while ($rest =~ s/\bh\(eventID//) { push @s, 'handler' }
     while ($rest =~ s/\bp\(&w\)//) { push @s, 'prop-callback' }
     # Calls into package functions and methods are steps too. Calls on an
-    # imported package or on Menu.dirty (a set.Set) only share a name.
+    # imported package, on Menu.dirty (a set.Set), or on a sync.Pool field
+    # named pool only share a name.
     $rest =~ s/\b(?:$pkgs)\.\w+\(//g;
-    $rest =~ s/\.dirty\.\w+\(//g;
+    $rest =~ s/\.(?:dirty|pool)\.\w+\(//g;
     for my $c (sort keys %$callees) {
       while ($rest =~ s/(?<![\w])(?:[\w)]+\.)*\Q$c\E\(//) { push @s, "call $c" }
     }
