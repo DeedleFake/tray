@@ -1,8 +1,8 @@
 dbusmenu.go reply
-  if call.Flags&flagReplyOwed != 0 > call send
+  if call.Flags&flagReplyOwed != 0 > call sendReply
 dbusmenu.go reply2
-  if call.Flags&flagReplyOwed != 0 > call send
-dbusmenu.go dbusmenu.send
+  if call.Flags&flagReplyOwed != 0 > call sendReply
+dbusmenu.go sendReply
   send
 dbusmenu.go dbusmenu.buildLayout
   if item == nil > call buildChildren
@@ -46,6 +46,8 @@ dbusmenu.go dbusmenu.EventGroup
 dbusmenu.go dbusmenu.AboutToShow
   menu.m.RLock
   defer menu.m.RUnlock
+  call sendReply
+  if node != nil && (needUpdate || len(node.getChildren()) == 0) > emit
 dbusmenu.go dbusmenu.AboutToShowGroup
   menu.m.RLock
   defer menu.m.RUnlock
@@ -114,6 +116,8 @@ menuitem.go MenuItem.emitPropertiesUpdated
 menuitem.go MenuItem.emitChildrenDisplayUpdated
   call emitUpdatedRows
 menuitem.go MenuItem.RequestActivation
+  menu.m.RLock
+  defer menu.m.RUnlock
   emit
 menuitem.go MenuItem.Type
   item.m.RLock
@@ -152,8 +156,18 @@ menuitem.go MenuItem.SetProps
 menuitem.go MenuItem.lock
   item.m.Lock
   item.m.Unlock
+props.go itemPropsStore.Get
+  if cached := s.allCache.Load(); cached != nil > call reply
+  call reply
+props.go itemPropsStore.GetAll
+  call reply
 props.go itemPropsStore.commit
   emit
   emit
+props.go menuPropsStore.Get
+  if cached := s.allCache.Load(); cached != nil > call reply
+  call reply
+props.go menuPropsStore.GetAll
+  call reply
 props.go menuPropsStore.commit
   emit

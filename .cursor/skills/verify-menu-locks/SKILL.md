@@ -1,6 +1,6 @@
 ---
 name: verify-menu-locks
-description: Model-check that deedles.dev/tray's Menu.m and MenuItem.m locks can never deadlock, using a TLA+ model of Go's sync.RWMutex with app goroutines calling the Menu and MenuItem API while godbus serves GetLayout, GetGroupProperties, GetProperty, Event, AboutToShow, and AboutToShowGroup on goroutines of their own. Code shapes are read from every lock site in the package, and any lock site the model does not know stops the run. A go/ast check also confirms that every function touching a menu tree field runs under Menu.m. Use when a change adds, removes, moves, or reorders a Lock, RLock, Unlock, RUnlock, or lock() call, calls a locking method from code that holds a lock, reads or writes MenuItem.parent or children, changes when a MenuEventHandler or prop callback runs, changes where a menu method writes its reply or what claimMenuReplies does, or bumps godbus, or when running /verify-menu-locks.
+description: Model-check that deedles.dev/tray's Menu.m and MenuItem.m locks can never deadlock, using a TLA+ model of Go's sync.RWMutex with app goroutines calling the Menu and MenuItem API while godbus serves GetLayout, GetGroupProperties, GetProperty, Event, AboutToShow, and AboutToShowGroup on goroutines of their own. Code shapes are read from every lock site in the package, and any lock site the model does not know stops the run. A go/ast check also confirms that every function touching a menu tree field runs under Menu.m. Use when a change adds, removes, moves, or reorders a Lock, RLock, Unlock, RUnlock, or lock() call, calls a locking method from code that holds a lock, reads or writes MenuItem.parent or children, changes when a MenuEventHandler or prop callback runs, changes where a menu method writes its reply or what claimReplies does, or bumps godbus, or when running /verify-menu-locks.
 ---
 
 # Verify menu locks
@@ -74,17 +74,17 @@ App calls take any item the app has, including removed ones, as the API allows. 
 The script stops with `MODEL STALE` when the code no longer matches the model:
 
 - Every lock site in the package's non-test `.go` files must match `model/lock-sites.txt`, unless it matches one of the code shapes below. A lock site is a function that takes or releases a lock, emits a signal or sends a reply with `conn.Send`, runs a handler or prop callback, or calls a function that does. `scripts/lock-sites` lists the steps of each one in order, including the `if` and `for` headers around them.
-- `claimMenuReplies` must not be a lock site, whatever the record says. It runs on godbus's reading goroutine, which the model assumes takes no menu lock.
+- `claimReplies` must not be a lock site, whatever the record says. It runs on godbus's reading goroutine, which the model assumes takes no menu lock.
 - godbus must be the version in `GODBUS_VERSION` in the script.
 
 These are assumptions the script cannot read from the code:
 
 - Changes to the menu tree happen under `Menu.m`, and so do all reads of it, so the model makes a function's tree reads and writes at the step that takes `Menu.m`. `TreeFieldsUnderMenuLock` checks the first half of this on the code.
 
-- godbus runs each method call on its own goroutine (`go conn.handleCall(msg)` in godbus `conn.go`), and its reading goroutine takes no menu lock. That goroutine runs the incoming interceptor, `claimMenuReplies`, before it starts the call's goroutine.
-- `conn.Emit`, `conn.Send`, and godbus writing a reply take `outputHandler.closed.lck` for reading and then `outputHandler.sendLck`, and nothing else, and they release both after the write (godbus `sendAndIfClosed`). Only `Conn.Close` writes `closed.lck`, and the menu never calls it under a lock. So these are not steps in the model. A write that never finishes, for example because the bus stops reading, would hold whatever menu locks the caller holds. That includes `Menu.m` in `SetProps` while it emits, and in `GetLayout`, `GetGroupProperties`, and `GetProperty` while they send their reply. The model assumes every write finishes.
+- godbus runs each method call on its own goroutine (`go conn.handleCall(msg)` in godbus `conn.go`), and its reading goroutine takes no menu lock. That goroutine runs the incoming interceptor, `claimReplies`, before it starts the call's goroutine.
+- `conn.Emit`, `conn.Send`, and godbus writing a reply take `outputHandler.closed.lck` for reading and then `outputHandler.sendLck`, and nothing else, and they release both after the write (godbus `sendAndIfClosed`). Only `Conn.Close` writes `closed.lck`, and the menu never calls it under a lock. So these are not steps in the model. A write that never finishes, for example because the bus stops reading, would hold whatever menu locks the caller holds. That includes `Menu.m` in `SetProps` while it emits, in `GetLayout`, `GetGroupProperties`, `GetProperty`, and `AboutToShow` while they send their reply, and in `AboutToShow` and `RequestActivation` while they emit. The model assumes every write finishes.
 - The modeled `MenuEventHandler` calls `SetProps` on its own item. A handler that calls something else runs the same way, with nothing held.
-- `prop.Properties` locks, used by `Item.SetProps` and the `Menu` property getters, are never taken while a menu lock is held. They are separate from this model.
+- The property stores' `mu` (`itemPropsStore` and `menuPropsStore` in `props.go`) is a leaf lock: `commit`, `Get`, and `GetAll` take no other lock under it, only `conn.Emit` and `conn.Send`, and no menu code takes it while holding a menu lock. It is separate from this model, and `scripts/lock-sites` lists the stores' reply calls only because `reply` sends.
 - `AppendChild` and `MoveBefore` reject a move that would put an item under itself or a descendant after taking `Menu.m` and before taking any item lock. This model does not include those attempts as their own steps; they take the same locks as other early returns under `Menu.m`.
 
 ## Read the result
@@ -130,12 +130,13 @@ Each step in the model carries an `at` string naming the statement it comes from
 | `MoveHead`, `MoveTail` | `appendChild` (behind both `AppendChild` methods) and `MenuItem.MoveBefore`: Menu lock, `getParent`, then `dst` and the old parent under the same conditions as the code |
 | `Getter` | `MenuItem.Label`, `Type`, `Enabled`, `Visible`, `IconName`, `IconData`, `Shortcut`, `ToggleType`, `ToggleState`, `VendorProp` |
 | `MenuHandler` | `ItemMenuHandler`'s prop callback, run by `Item.SetProps` |
+| `RequestActivation` | `MenuItem.RequestActivation`: `menu.m.RLock()` around the `nodes` lookup and the emit |
 | `GetLayoutHead`, `GetLayoutTail`, `Walk` | `dbusmenu.GetLayout` under `menu.m.Lock()`, then `buildLayout` read-locking each item while `buildChildren` walks under it, then `reply2` before the unlock |
 | `GroupHead`, `GroupTail` | `dbusmenu.GetGroupProperties`: `menu.m.RLock()`, then each item's `RLock` and `RUnlock` in turn, then `reply` before the unlock |
 | `PropHead`, `PropTail` | `dbusmenu.GetProperty`: `menu.m.RLock()`, then the item's, then `reply` before both unlocks |
-| `Send` | `reply`, `reply2`, and `dbusmenu.send`, which write the reply with `conn.Send`. Not a step, like `Emit`. |
+| `Send` | `reply`, `reply2`, and `sendReply`, which write the reply with `conn.Send`. Not a step, like `Emit`. |
 | `EventHead`, `EventTail` | `dbusmenu.event` and `getHandler`, then the handler |
-| `ShowProg`, `ShowGroupProg` | `dbusmenu.AboutToShow` and `AboutToShowGroup` |
+| `ShowProg`, `ShowGroupProg` | `dbusmenu.AboutToShow`, which sends its reply and may emit `LayoutUpdated` under the read lock, and `AboutToShowGroup` |
 | `Step` | `sync.RWMutex` `Lock`, `RLock`, `Unlock`, and `RUnlock` in Go's `src/sync/rwmutex.go` |
 
 ## Break tests
@@ -156,13 +157,14 @@ None. The current code passes every property within the bounds above.
 
 ## Keep it in step with the code
 
-Sync commit: `22acd23` (the model was last confirmed to describe the covered code at this commit)
+Sync commit: `6b63b4d` (the model was last confirmed to describe the covered code at this commit)
 
 Covered code:
 
 - `menu.go`: `Menu.lock`, `Menu.updateLayout`, `ItemMenuHandler`
-- `menuitem.go`: every function that reads or writes `parent` or `children`, `Menu.AddChild`, `MenuItem.AddChild`, `MenuItem.Remove`, `appendChild`, `MenuItem.MoveBefore`, `MenuItem.SetProps`, `MenuItem.lock`, `MenuItem.getParent`, the `MenuItem` getters
-- `dbusmenu.go`: `GetLayout`, `buildLayout`, `buildChildren`, `GetGroupProperties`, `GetProperty`, `getHandler`, `event`, `Event`, `EventGroup`, `AboutToShow`, `AboutToShowGroup`, `claimMenuReplies`, `reply`, `reply2`, `dbusmenu.send`
+- `menuitem.go`: every function that reads or writes `parent` or `children`, `Menu.AddChild`, `MenuItem.AddChild`, `MenuItem.Remove`, `appendChild`, `MenuItem.MoveBefore`, `MenuItem.SetProps`, `MenuItem.lock`, `MenuItem.getParent`, `MenuItem.RequestActivation`, the `MenuItem` getters
+- `dbusmenu.go`: `GetLayout`, `buildLayout`, `buildChildren`, `GetGroupProperties`, `GetProperty`, `getHandler`, `event`, `Event`, `EventGroup`, `AboutToShow`, `AboutToShowGroup`, `claimReplies`, `reply`, `reply2`, `sendReply`
+- `props.go`: `commit`, `Get`, and `GetAll` on both stores, for the leaf `mu`
 - `item.go`: `Item.SetProps`, for when prop callbacks run, and `New`, for the connection options
 - `go.mod`: the `github.com/godbus/dbus/v5` version
 
